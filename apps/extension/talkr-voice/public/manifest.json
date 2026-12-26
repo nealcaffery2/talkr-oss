@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Talkr",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Cloud dialer: dial, text, and run the call from any tab. Click any phone number on any page to call it.",
   "minimum_chrome_version": "116",
   "permissions": [
@@ -18,7 +18,9 @@
     "https://*.vercel.app/*",
     "https://*.up.railway.app/*",
     "https://*.fly.dev/*",
-    "https://*.onrender.com/*"
+    "https://*.onrender.com/*",
+    "https://api.talkr.example.com/*",
+    "https://*.workers.dev/*"
   ],
   "background": {
     "service_worker": "service-worker.js",
@@ -26,8 +28,13 @@
   },
   "content_scripts": [
     {
-      "matches": ["http://*/*", "https://*/*"],
-      "js": ["content.js"],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_idle",
       "all_frames": true,
       "match_about_blank": false

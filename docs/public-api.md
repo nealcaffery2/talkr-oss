@@ -126,7 +126,7 @@ Chosen from the **real canonical vocabulary** (`packages/core/src/events.ts` / t
 
 `call.overflow` is not in this table on purpose: it is sent synchronously by the inbound call control, before the caller is dialled on to a number's overflow line, to every subscription that listens for `call.no_answer` ([inbound-routing.md](inbound-routing.md) §11). Same headers and signature, delivered once, no retries.
 
-`disposition.created` is not a canonical telephony event (dispositions are human wrap-up, not provider events), so it is sourced from the append-only audit trail the disposition service already writes transactionally — same event-sourced discipline, no service edits.
+`disposition.created` is not a canonical telephony event (dispositions are Talkr's or a person's, not provider events), so it is sourced from the append-only audit trail the disposition service already writes transactionally — same event-sourced discipline, no service edits.
 
 ### Emission (decoupled fan-out — `apply-events.ts` untouched)
 

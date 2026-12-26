@@ -3,7 +3,7 @@
  * gets before the caller is dialled on to the AI line, and who gets it.
  */
 import { describe, expect, it } from 'vitest';
-import { buildOverflowNotice, rungUserId, wantsOverflowNotice } from '../src/services/overflow.js';
+import { buildOverflowNotice, flowShouldOverflow, redirectFrom, rungUserId, wantsOverflowNotice } from '../src/services/overflow.js';
 
 describe('overflow notice', () => {
   it('carries the caller, the rep line, the overflow line and the rep', () => {
@@ -34,6 +34,31 @@ describe('overflow notice', () => {
     expect(rungUserId({ userId: null, raw: { routing: { action: 'ring_users', userIds: ['u2'] } } })).toBe('u2');
     expect(rungUserId({ userId: null, raw: { routing: { action: 'ring_users', userIds: ['u2', 'u3'] } } })).toBeNull();
     expect(rungUserId({ userId: null, raw: { routing: { action: 'voicemail' } } })).toBeNull();
+  });
+
+  it('a flow that rang the owner, then the team, is still the line owner call', () => {
+    expect(rungUserId({ userId: null, raw: { routing: { action: 'ring_users', userIds: ['u2', 'u3'] } } }, 'owner')).toBe('owner');
+    expect(rungUserId({ userId: null, raw: null }, 'owner')).toBe('owner');
+    expect(rungUserId({ userId: 'u1', raw: null }, 'owner')).toBe('u1');
+  });
+
+  it('a subscriber can name another AI line; anything malformed is ignored', () => {
+    expect(redirectFrom({ ok: true, overflow_to: '+12105559557' })).toBe('+12105559557');
+    expect(redirectFrom({ overflow_to: ' +12105559557 ' })).toBe('+12105559557');
+    expect(redirectFrom({ ok: true })).toBeNull();
+    expect(redirectFrom({ overflow_to: '2105559557' })).toBeNull();
+    expect(redirectFrom({ overflow_to: 12105559557 })).toBeNull();
+    expect(redirectFrom(null)).toBeNull();
+  });
+
+  it('a call flow overflows before voicemail, except after hours or behind a menu', () => {
+    const ringThenVm = { nodes: { ring: { type: 'ring' }, team: { type: 'ring' }, vm: { type: 'voicemail' } } };
+    expect(flowShouldOverflow(ringThenVm, [{ type: 'ring', detail: 'No answer' }, { type: 'voicemail', detail: 'Voicemail' }])).toBe(true);
+    expect(flowShouldOverflow(ringThenVm, [])).toBe(true);
+    const withHours = { nodes: { hours: { type: 'hours' }, ...ringThenVm.nodes } };
+    expect(flowShouldOverflow(withHours, [{ type: 'hours', detail: 'Closed' }, { type: 'voicemail' }])).toBe(false);
+    expect(flowShouldOverflow(withHours, [{ type: 'hours', detail: 'Open' }])).toBe(true);
+    expect(flowShouldOverflow({ nodes: { menu: { type: 'menu' }, vm: { type: 'voicemail' } } }, [])).toBe(false);
   });
 
   it('missed-call subscribers hear about overflow; inactive or unrelated ones do not', () => {

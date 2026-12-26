@@ -293,9 +293,16 @@ export const cancelSiblingDials: JobHandler = async (deps, job) => {
   if (ids.length === 0) return;
   const calls = await dbh.db.select().from(schema.calls).where(inArray(schema.calls.id, ids));
 
-  for (const call of calls) {
-    if (isTerminalCallStatus(call.status)) continue;
-    if (!call.providerCallId) continue;
+  // All at once: this job runs inside the winner's answer request, and lines
+  // canceled one after another held that seller's bridge for each round trip.
+  await Promise.all(calls.map(async (call) => {
+    if (isTerminalCallStatus(call.status)) return;
+    if (!call.providerCallId) return;
+    // A line that already answered and is hearing the recording (a machine
+    // whose held win was given back, a second answer) is not ringing: a
+    // cancel now would cut the message off.
+    const raw = call.raw as Record<string, unknown>;
+    if (raw.abandoned === true || (typeof raw.amdResult === 'string' && raw.amdResult.startsWith('machine'))) return;
     // Journal insert is the exactly-once gate: only the run that wins the
     // insert issues the provider cancel; re-runs are no-ops.
     const gate = await dbh.db
@@ -311,7 +318,7 @@ export const cancelSiblingDials: JobHandler = async (deps, job) => {
       })
       .onConflictDoNothing()
       .returning({ id: schema.callEvents.id });
-    if (gate.length === 0) continue;
+    if (gate.length === 0) return;
     try {
       await provider.cancelCall(call.providerCallId);
       logger.info({ callId: call.id, providerCallId: call.providerCallId }, 'losing leg canceled');
@@ -319,7 +326,7 @@ export const cancelSiblingDials: JobHandler = async (deps, job) => {
       logger.warn({ callId: call.id, err: (err as Error).message }, 'cancel failed');
       throw err; // retry — the provider's canceled webhook makes it terminal
     }
-  }
+  }));
 };
 
 /** Seed the self-perpetuating dialer-watch sweep (idempotent per bucket). */

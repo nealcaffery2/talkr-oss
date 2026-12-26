@@ -16,7 +16,7 @@ The repository holds two systems:
    plus an offline pipeline that turns past recordings into a searchable
    pattern library.
 
-**Status:** pre-1.0 (`0.1.0`). The Platform test suite (79 files, 828 tests)
+**Status:** pre-1.0 (`0.1.0`). The Platform test suite (102 files, 1,027 tests)
 runs the real Fastify app, worker and migrations against Postgres 16. A few
 Telnyx behaviours are not yet confirmed against a live account; they are listed
 in [docs/telnyx-setup.md](docs/telnyx-setup.md) under "Still unverified". The
@@ -27,8 +27,45 @@ files are short examples to replace with your own.
 - Setup with an AI coding assistant: [SETUP-WITH-AI.md](SETUP-WITH-AI.md)
 - Design docs: [docs/architecture.md](docs/architecture.md)
 
+## What you need and what it costs
+
+The code is free (MIT). You pay the services it runs on, directly, with your
+own accounts. Prices are US list prices read in December 2026; check the linked
+pages before you budget.
+
+| Account | Needed for | Cost |
+|---|---|---|
+| None | Trying it on your own computer: Node 20+, npm and Postgres 16 | $0 |
+| [Supabase](https://supabase.com/pricing) | Sign-in, and the Postgres database | $0 on Free (500 MB, paused after a week idle) or $25/month on Pro |
+| [Cloudflare](https://developers.cloudflare.com/workers/platform/pricing/) | Hosting the API and web app. Any Docker host or Vercel works instead | $5/month for Workers Paid, plus usage past the included amounts |
+| [Telnyx](https://telnyx.com/pricing/voice-api) | Calls and texts | Pay as you go, see below |
+| Deepgram, Anthropic | Optional: transcripts, call notes, scoring | Pay as you go |
+| Google Cloud | Optional: Google sign-in in the extension | $0 for the OAuth client |
+
+**A small team running calls and texts pays about $30 a month fixed, plus
+Telnyx usage.** Telnyx's published US rates:
+
+- Phone number: from $1 a month each.
+- Calls: $0.005 a minute outbound or $0.0032 inbound for the phone line, plus
+  $0.002 a minute for each of the voice API, the browser leg and recording, and
+  $0.002 per person for the conference room. A recorded browser call comes to
+  roughly 1.5 to 2 cents a minute.
+- Texts: $0.004 per part plus the carrier's fee, usually $0.0035 to $0.005, so
+  just under a cent for a short text.
+- [10DLC registration](https://support.telnyx.com/en/articles/5634625-10dlc-fees-and-charges),
+  which US carriers require before you text from a local number: $4.50 for the
+  brand, $15 for each campaign review, then $1.50 to $10 a month per campaign
+  with the first three months billed up front. Plan on $25 to $50 to start.
+  Approval is the carriers' call and is not instant. Calling works without it.
+
+Setup order: run it locally, create the Supabase project, deploy the API and
+the web app, then add Telnyx. [SETUP.md](SETUP.md) walks through it, or hand
+[SETUP-WITH-AI.md](SETUP-WITH-AI.md) to an AI coding assistant. You need to be
+comfortable with a terminal, or have an assistant that is.
+
 ## Contents
 
+- [What you need and what it costs](#what-you-need-and-what-it-costs)
 - [Architecture](#architecture)
 - [Features](#features)
 - [Quick start (local, no carrier)](#quick-start-local-no-carrier)
@@ -157,7 +194,7 @@ password; the Google button is in the Chrome extension.
 - Browser softphone on `@telnyx/webrtc`; the server opens the rep's leg (`POST /v1/calls/:id/browser-leg`) and the browser answers it silently (`apps/web/lib/softphone-engine.ts`).
 - Calls run in a conference room by default, so hold, add call, merge, and warm or blind transfer are server operations (`CALL_CONTROL_MODE=conference`; `bridge` is the two-leg fallback).
 - Suppression (DNC) check before every outbound call (`apps/server/src/services/calls.ts`).
-- Wrap-up with dispositions after each call; the default set includes a DNC disposition that adds suppression (`apps/server/src/seed.ts`).
+- Calls file their own outcome: no answer, voicemail and quick hang-ups at the end of the call, conversations from the AI call notes, or `other` after 20 minutes without a verdict (`apps/server/src/services/auto-disposition.ts`). A CRM or rep can still set one (`POST /v1/calls/:id/disposition`); the DNC outcome adds suppression.
 - Manager monitoring: listen, whisper and barge on a live call (`/v1/calls/:id/monitor`, `packages/core/src/conference.ts`).
 - Outbound AI calls through Telnyx AI Assistants, with the same suppression and caller-ID rules (`/v1/ai-calls`, [docs/live-ai.md](docs/live-ai.md)).
 
@@ -168,7 +205,8 @@ password; the Google button is in the Chrome extension.
 ### Dialers
 - Campaigns of leads with power, progressive and parallel dial sessions (`/v1/campaigns`, `/v1/dial-sessions`, [docs/dialers.md](docs/dialers.md)).
 - Calling windows, per-day and total attempt caps, and a 3% abandonment cap that drops parallel dialing to one line.
-- Answering-machine detection with hang-up or voicemail drop (`packages/core/src/dialer.ts`).
+- Answering-machine detection with hang-up or voicemail drop, running behind the call so nobody who answers waits in silence. Premium detection per campaign or org-wide (`dialerAmdDetection`).
+- An optional always-open rep line for parallel sessions, so a seller who answers is connected at once (`dialerHotLine`), and a win that turns out to be a voicemail hands the batch back.
 - Predictive pacing is built but off (`DIALER_PREDICTIVE_ENABLED`).
 
 ### SMS inbox
@@ -312,12 +350,12 @@ The short version. [SETUP.md](SETUP.md) has every step and check.
 
 1. **Postgres 16.** Any managed Postgres works. Migrations in `packages/db/migrations/` apply automatically when the server, worker, seed or serverless function boots (ledger table `_talkr_migrations`).
 2. **Supabase project for auth.** Talkr users are Supabase Auth users. Set `AUTH_JWT_SECRET`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and optionally `SUPABASE_SERVICE_ROLE_KEY` for invite emails.
-3. **Deploy the API.** Docker (root `Dockerfile`, example `fly.example.toml`) or Vercel (`apps/server/vercel.json`). Set `PUBLIC_BASE_URL` to the API's public HTTPS origin and `WEB_ORIGIN` to the web app's origin(s). Run a worker process, set `WORKER_INLINE=true`, or use the Vercel cron.
+3. **Deploy the API.** Docker (root `Dockerfile`, example `fly.example.toml`), Cloudflare Workers (`apps/server/wrangler.jsonc`) or Vercel (`apps/server/vercel.json`). Set `PUBLIC_BASE_URL` to the API's public HTTPS origin and `WEB_ORIGIN` to the web app's origin(s). Run a worker process, set `WORKER_INLINE=true`, or use the Cloudflare or Vercel cron.
 4. **Deploy the web app** (`apps/web`) with `NEXT_PUBLIC_API_URL` set to the API origin.
 5. **Telnyx.** Set `VOICE_PROVIDER=telnyx` and `TELNYX_API_KEY`. On boot the server creates the TeXML app, credential SIP connection, outbound voice profile and messaging profile it needs, or you create them by hand ([docs/telnyx-setup.md](docs/telnyx-setup.md)). Buy or import a number through the API ([SETUP.md step 8.4](SETUP.md#84-numbers)).
 6. **Google sign-in** (optional): see [OAuth](#oauth-and-partner-sign-in).
 7. **Transcription and AI** (optional): `DEEPGRAM_API_KEY`, `ANTHROPIC_API_KEY`.
-8. **Chrome extension:** add your own manifest `key`, add your API origin to `host_permissions`, build, and hand out the zip.
+8. **Chrome extension:** add your own manifest `key`, build with `VITE_TALKR_API_URL` set to your API, and hand out the zip ([SETUP.md step 9](SETUP.md#9-build-and-load-the-chrome-extension)).
 9. **CLOZR** (optional): a `partner_apps` row or the `PARTNER_*` variables.
 10. **Verify:** `GET /health/deep` shows `ok: true` and `provider: "telnyx"`; place a test call to a phone you own.
 
@@ -444,7 +482,7 @@ validation for URL fields such as `SUPABASE_URL`.
 | `AI_AGENT_MODEL` | No | Model for sequence agent steps and smart routing; defaults to the builder model. |
 | `RECORDINGS_DIR` | No (`./data/recordings`) | Where mirrored recording media is written. |
 | `WORKER_INLINE` | No (off) | `true` or `1` runs the worker inside the API process. |
-| `CRON_SECRET` | Yes on serverless | Bearer the scheduler sends to `GET /internal/tick`. Vercel sends it on its own when the variable is set. Unset, the tick refuses every caller. |
+| `CRON_SECRET` | Yes on serverless | Bearer the scheduler sends to `GET /internal/tick`. Vercel and the Cloudflare entry (`src/cloudflare.ts`) send it on their own when it is set. Unset, the tick refuses every caller. |
 | `CALL_CONTROL_MODE` | No (`conference`) | `conference` or `bridge`. |
 | `RECONCILE_DELAY_MS` | No (`120000`) | Delay before post-call reconciliation. |
 | `JOB_BACKOFF_BASE_MS` | No (`30000`) | Job retry backoff base. |
@@ -468,6 +506,11 @@ Other server-side variables:
 |---|---|---|
 | `DATABASE_URL_FALLBACK` | `src/serverless.ts` | Second connection string tried if `DATABASE_URL` fails at boot. |
 | `TALKR_CONFIG_FILE` | `src/serverless.ts` | JSON file of baked settings; default `apps/server/config/deployment.json`. Real env vars win. |
+| `DB_POOL_MAX` | `src/serverless.ts` | Request connection pool size (default 3). |
+| `DB_JOB_POOL_MAX` | `src/serverless.ts` | Separate pool for background jobs; unset, jobs share the request pool. |
+| `TALKR_SKIP_MIGRATE` | `src/serverless.ts` | `1` skips migrations at boot, for hosts with no files (Cloudflare). |
+| `AUTH_CACHE_MS` | `src/auth.ts` | How long a verified token's user is remembered. |
+| `EARLY_CUSTOMER_DIAL` | `src/services/conference-dial.ts` | `1` rings the customer while the rep's browser is still connecting; a list of user ids limits it to those reps. |
 | `DEMO_USER_EMAIL` | `npm run seed:demo -w apps/server` | User whose workspace receives demo history. |
 | `TEST_DATABASE_URL` | tests | Default `postgres://postgres@127.0.0.1:5544/talkr_platform_test`. |
 
@@ -500,7 +543,8 @@ Other server-side variables:
 
 ```
 apps/server/                 Fastify API, webhook ingest, TeXML endpoints, worker,
-                             serverless entry (src/serverless.ts), seeds
+                             serverless entry (src/serverless.ts), Cloudflare entry
+                             (src/cloudflare.ts), seeds
 apps/web/                    Next.js app: marketing pages at /, workspace at /dialer,
                              /messages, /calls, /contacts, /campaigns, /reports, /team, ...
 apps/extension/talkr-voice/  Chrome MV3 softphone (separate npm project)

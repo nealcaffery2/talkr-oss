@@ -88,7 +88,7 @@ function mapServiceError(err: unknown, reply: FastifyReply): FastifyReply | null
     not_found: 404,
     number_protected: 422,
   };
-  return reply.code(status[err.code]).send({ error: err.code, message: err.message });
+  return reply.code(status[err.code]).send({ error: err.code, message: err.message, ...(err.reason ? { reason: err.reason } : {}) });
 }
 
 /** One inbox row, wire shape. Every Phase 4 field keeps its name and meaning. */

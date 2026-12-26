@@ -477,6 +477,7 @@ export function registerNumberRoutes(app: FastifyInstance, deps: AppDeps): void 
     const facts = await loadFlowFacts(dbh.db, ctx.orgId, {
       now: input.at ? new Date(input.at) : new Date(),
       leadOwnerUserId,
+      lineOwnerUserId: number.assignedUserId,
       lastContactPhone: input.from && flowUsesLastContact(checked.flow) ? input.from : null,
       available: input.use_presence ? 'presence' : { except: input.unavailable_user_ids ?? [] },
     });

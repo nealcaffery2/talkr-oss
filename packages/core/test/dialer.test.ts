@@ -14,6 +14,7 @@ import {
   conservativePacer,
   effectiveLineCount,
   isAbandonmentCapBreached,
+  callHadConversation,
   isMachineAnsweredBy,
   isWithinCallingWindow,
   pickNextCampaignLead,
@@ -396,5 +397,19 @@ describe('isAiLine', () => {
     expect(isAiLine({ label: 'AIM Properties' })).toBe(false);
     expect(isAiLine({ label: null })).toBe(false);
     expect(isAiLine({})).toBe(false);
+  });
+});
+
+describe('callHadConversation', () => {
+  it('skips calls nobody answered and calls a machine answered', () => {
+    for (const status of ['no_answer', 'busy', 'failed', 'canceled']) expect(callHadConversation({ status, raw: null })).toBe(false);
+    expect(callHadConversation({ status: 'completed', raw: { amdResult: 'machine_end_beep' } })).toBe(false);
+    expect(callHadConversation({ status: 'completed', raw: { vmDropUrl: 'https://x/vm.mp3' } })).toBe(false);
+    expect(callHadConversation({ status: 'completed', raw: { abandoned: true } })).toBe(false);
+  });
+  it('keeps a person who answered, and a call still in flight', () => {
+    expect(callHadConversation({ status: 'completed', raw: { amdResult: 'human' } })).toBe(true);
+    expect(callHadConversation({ status: 'completed', raw: null })).toBe(true);
+    expect(callHadConversation({ status: 'in_progress', raw: {} })).toBe(true);
   });
 });

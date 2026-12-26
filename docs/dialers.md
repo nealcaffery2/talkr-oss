@@ -166,12 +166,12 @@ on them.
 
 ## 4. Per-mode semantics
 
-**Power** — the rep drives. `next` dials one lead; wrap-up (disposition)
+**Power** — the rep drives. `next` dials one lead; a filed outcome
 never auto-dials; the rep presses Next again. The baseline mode; everything
 else builds on it.
 
 **Progressive** — the platform drives, one call at a time. When a session
-call's disposition is saved, the wrap-up path enqueues a `campaign-advance`
+call's disposition is saved, the service enqueues a `campaign-advance`
 job (dedupe key `campaign-advance:{callId}` — exactly once per call, no
 matter how many times the disposition is re-saved). The handler applies the
 disposition outcome to the campaign_lead (all modes) and, for progressive
@@ -209,8 +209,70 @@ provider interface) with `?call=<id>&leg=pstn` status callbacks and an
 - Losing legs' campaign_leads are retry-scheduled by the watcher (§5) when
   their `call.canceled` terminal event lands.
 
-Parallel advance is explicit (`next`), like power — the rep finishes wrap-up
-and asks for the next batch.
+**The parked rep leg ("hot line").** Bridging at the answer still rings the
+rep's browser first: about 3s of ringback for a seller who has just said
+hello (measured 2026-11-24: 1.0s in the handler, 2.9s for the browser to pick
+up). Mojo and the like keep the rep on an open line instead. So a browser
+that can do it calls `POST /v1/dial-sessions/:id/agent-leg {batch_id}` right
+after `next`, once its softphone is listening for the invite (rung from
+`next` itself, the invite could beat the softphone's arming, and an idle
+softphone drops a ring from one of our own numbers as a stray). When
+`organizations.settings.dialerHotLine` is `true` (or lists the rep's user id)
+and the batch is still ringing with no winner, Talkr REST-dials the rep's
+browser from the batch's first caller ID with inline
+`<Pause length="90"/><Hangup/>` and answers `agent_leg: true`; otherwise
+`false` and nothing changes. The leg's state lives on the session row
+(`meta.agentLeg`: `ringing`, `up`, `bridged`, `gone`), written under the
+session lock and fed by `/webhooks/telnyx/agent-leg`.
+
+At `/twiml/campaign-answer` the winner claim reads that leg under the same
+session lock:
+
+- **leg up:** the seller's TeXML is the call's room (`talkr-<callId>`,
+  `roomJoinTexml`, recorded from the customer side) and the rep's leg is
+  redirected into it (`/twiml/join-room?as=agent`). Live-checked: a leg held on
+  `<Pause>` joins the room on a call update.
+- **leg still ringing:** the seller waits in the room on its hold music and
+  the claim leaves `pendingCallId`; the leg's `in-progress` callback moves it
+  in. If the leg ends without answering, the seller hears the recording and
+  the call is journaled abandoned (`rep_unreachable`).
+- **no leg** (older browser, setting off, the ring failed): `<Dial><Sip>`.
+
+The call is then an ordinary room: `raw.promotedRoom` and both
+`call_participants` rows are written at the claim, so transfer, monitoring and
+hold work as on a hand-dialed call. One leg per batch; the browser hangs it up
+when the batch rings out.
+
+**A held win.** First answer wins, but a phone that is off goes to voicemail
+two seconds in, and that voicemail used to win the batch and cancel the people
+still ringing (2026-11-24). So when the claim finds a parked leg whose browser
+sent `hold: true` with `/agent-leg`, and the line's detector names a machine
+early (`raw.amdEarly`: premium, or a `hangup` campaign), the win is stamped
+`raw.winHeld` with `winAt` and the sibling cancel is not queued. The rep is in
+the room with whoever answered at once, as before. Then:
+
+- **machine** (`/twiml/campaign-amd`, or the rep's Drop VM): `releaseHeldWin`
+  clears the win under the session lock, the seller leg goes to the recording,
+  and the rep's leg is redirected back to `/twiml/agent-park` (`agentLeg` back
+  to `up`). The `amd` session event carries `parked: true`. The next line to
+  answer claims the batch and the same leg is moved into its room; the leg's
+  `call_legs` and `call_participants` rows move with it.
+- **anything else from the detector:** `confirmHeldWin` drops `winHeld` and
+  queues `cancel-sibling-dials`.
+- **no word in 6 s** (`HELD_WIN_MAX_MS`): the same, the next time the browser
+  reads `GET /v1/dial-sessions/:id`, which it does every couple of seconds
+  while a batch is out. That response also carries `agent_leg`, the parked
+  leg's state, so a browser that missed the stream event knows its line is
+  waiting again.
+- **nothing else ringing** when the machine is named: the win stays on the
+  books and the leg ends, as without a hold.
+
+A second line that answers while a win is still held is a second answer like
+any other: it hears the recording and counts toward the abandonment cap. A
+browser that does not send `hold` gets the old rule, cancelled at the answer.
+
+Parallel advance is explicit (`next`), like power — the rep finishes the
+call and asks for the next batch.
 
 **Predictive** — **designed, not shipped, disabled by config.** See §6.
 
@@ -322,25 +384,63 @@ carry a whole list. A campaign pin still wins when a manager sets one.
 ## 8. AMD (answering machine detection)
 
 Available on REST dials only (carrier constraint), i.e. parallel mode.
-`amdEnabled` sets `MachineDetection` on `calls.create` — `Enable` for the
-`hangup` action, `DetectMessageEnd` for `voicemail_drop` (so the drop lands
-after the greeting/beep), with `MachineDetectionTimeout` capped at 6s: the
-carrier's 30s default held a quiet human in dead air for the whole wait (and
-abandoned every sibling line that answered meanwhile). A `not_sure` verdict
-at the cap is bridged like a human. Telnyx then includes `AnsweredBy` on the answerUrl
-request and on status callbacks; the adapter normalizes `AnsweredBy` into
-canonical call-event data (`data.answeredBy`, additive in
-`packages/provider-telnyx/src/normalize.ts` + `packages/core/src/events.ts`).
+`amdEnabled` sets `MachineDetection` on `calls.create` (`Enable` for the
+`hangup` action, `DetectMessageEnd` for `voicemail_drop`, so the verdict lands
+at the beep) with `AsyncAmd` and `AsyncAmdStatusCallback`
+`/twiml/campaign-amd?call=`. **Detection runs behind the call.** Held in
+front of it, Telnyx does not request the answer URL until it has decided, and
+the person who picked up hears nothing for that long: seconds for a clear
+`human` and up to half a minute for an `unknown`, so they hang up before the
+rep is on. So `/twiml/campaign-answer` bridges (or abandons) whoever
+answers, at once, and the verdict arrives later.
 
-On a machine (`machine_start`, `machine_end_*`, `fax`) at
-`/twiml/campaign-answer`:
+On a verdict sure enough to take a line off a rep who is already talking on
+it (`machine_end_beep`, `fax`; and `machine_start` on a `hangup` campaign,
+where it is the only machine verdict) at `/twiml/campaign-amd`:
 
-- `hangup`: respond `<Hangup/>`; journal `call.amd` (answeredBy + action);
-  `raw.amdResult` stamped; campaign_lead outcome `machine_hangup` + retry
-  schedule.
-- `voicemail_drop`: respond `<Say>{amdVoicemailText}</Say><Hangup/>`;
-  journal as above; campaign_lead outcome `voicemail_dropped` + retry
-  schedule.
+- journal `call.amd` (answeredBy + action), stamp `raw.amdResult`,
+  retry-schedule the campaign_lead (`machine_hangup` or `voicemail_dropped`),
+  recompute counters, publish `session.updated` event `amd`;
+- `hangup`: hang the seller leg up;
+- `voicemail_drop`: redirect the seller leg to `/twiml/campaign-vm-drop`
+  (`<Play>` the rep's recording or `<Say>{amdVoicemailText}`, `<Hangup/>`);
+- hang up the rep's client leg, so the rep is free for the next batch while
+  the recording plays.
+
+`amdDetection: 'premium'` sends `DetectionMode: Premium`. The regular
+detector judges by timing and rarely names a machine: in testing,
+voicemails came back `unknown` after a 30s beep wait. The same test line gave `unknown` at 38s on
+regular and `machine_end_silence` + `machine_end_beep` at 32s on premium (two
+callbacks; only the beep acts). Premium is $0.0065 a call against $0.002.
+`organizations.settings.dialerAmdDetection: 'premium'` does the same for
+every session in the org, whatever its campaign says.
+
+On premium the dial asks for `Enable`, not `DetectMessageEnd`, and
+`machine_start` acts (the callback URL carries `p=1`): the rep is taken off
+the line a few seconds into the greeting, before the voicemail's own tone is
+in their ear. The seller leg then goes to `/twiml/campaign-vm-drop?wait=1`,
+which answers `<Record playBeep="false" timeout="2" maxLength="20">` with the
+plain drop URL as its action: `<Record>` is the verb with a silence timer, so
+the recording starts once the greeting has been quiet for 2s. `playBeep`
+defaults to true and would put a tone of ours on the seller's voicemail. The
+rep's own press (`/v1/calls/:id/vm-drop`) waits the same way, since they
+press mid-greeting. Not yet seen on a real voicemail: how early premium says
+`machine_start`, and how `<Record>`'s silence timer behaves on one.
+
+`POST /v1/calls/:id/vm-drop` is the rep calling it: same journal and lead
+outcome with `answeredBy: machine_rep`, the seller leg goes to the recording
+(`audio_url` for one other than the session's) and the rep is free at once.
+409 `not_a_session_line` for a call Talkr did not dial for a session; the
+browser plays the recording itself there.
+
+A leg that lost the batch (`raw.abandoned`) is already hearing the recording
+and is left alone. A `human` or `unknown` verdict changes nothing, and neither
+does `machine_end_silence` / `machine_end_other`: those come from timing rules
+(3.5s of silence, a long first sentence) that a seller who lets the rep talk
+first also fits, so the rep, who can hear which it is, keeps the line. The rep
+hears a machine's greeting until the verdict; that is the price of nobody
+hearing dead air. A request that still carries `AnsweredBy` (detection held
+in front) is handled at `/twiml/campaign-answer` as before.
 
 `human` (or AMD off) proceeds to the normal bridge/abandon decision.
 Machine-answered calls are **excluded from the abandonment-rate denominator**
@@ -364,8 +464,8 @@ campaign name + mode, dialed/connected/abandoned counters, the current lead
 card (contact, phone, property, lead status/source), explicit **Next** in
 power/parallel, auto-advance countdown (cancelable — cancel pauses the
 session) in progressive, all live via the existing SSE stream. A session
-call is a normal call: the existing global CallBar and WrapUp drive the
-in-call and disposition experience; the softphone gains one additive
+call is a normal call: the existing global CallBar drives it and the outcome
+files itself (`services/auto-disposition.ts`); the softphone gains one additive
 `connectExisting(call)` to open the media leg for a server-created call.
 
 ## 10. Documented assumptions

@@ -61,8 +61,12 @@ export interface CanonicalCallEvent extends CanonicalEventBase {
   data: {
     /** Our call id when the webhook URL carried it (statusCallback query param). */
     talkrCallId?: string;
-    /** Which leg this event describes, when the URL carried it. */
-    legRole?: 'client' | 'pstn';
+    /**
+     * Which leg this event describes, when the URL carried it. `party` is a
+     * leg added to a live room (transfer target, added call): it never
+     * decides the call's own status.
+     */
+    legRole?: 'client' | 'pstn' | 'party';
     /** Parent provider call id (Twilio ParentCallSid) when present. */
     parentProviderCallId?: string;
     from?: string;

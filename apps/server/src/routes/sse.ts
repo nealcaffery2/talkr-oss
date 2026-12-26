@@ -16,6 +16,31 @@ interface SseClient {
   end: () => void;
 }
 
+/**
+ * Where the bus listens. LISTEN needs a session that stays open, and
+ * Supabase's pooler only gives one on port 5432: on 6543 (transaction mode,
+ * what the request pool uses) the LISTEN is accepted and then dropped with the
+ * transaction, so no event ever arrives and nothing says so. That was every
+ * text pop-up and live call update on Cloudflare until 2026-11-25.
+ * EVENT_BUS_DATABASE_URL overrides.
+ */
+export function busConnectionString(databaseUrl: string): string {
+  if (process.env.EVENT_BUS_DATABASE_URL) return process.env.EVENT_BUS_DATABASE_URL;
+  try {
+    const u = new URL(databaseUrl);
+    if (u.hostname.endsWith('.pooler.supabase.com') && u.port === '6543') {
+      u.port = '5432';
+      return u.toString();
+    }
+  } catch {
+    /* not a URL we can read: use it as given */
+  }
+  return databaseUrl;
+}
+
+/** What the bus is doing, for /health/deep: silence here used to look exactly like a quiet floor. */
+export const busStatus = { listening: false, port: '', since: null as string | null, events: 0, lastEventAt: null as string | null, lastError: null as string | null, clients: 0 };
+
 export function registerSseRoutes(app: FastifyInstance, deps: AppDeps): void {
   const clients = new Set<SseClient>();
   let subscription: BusSubscription | null = null;
@@ -23,9 +48,13 @@ export function registerSseRoutes(app: FastifyInstance, deps: AppDeps): void {
 
   async function ensureSubscribed(): Promise<void> {
     if (subscription) return;
+    const url = busConnectionString(deps.config.DATABASE_URL);
+    try { busStatus.port = new URL(url).port; } catch { busStatus.port = '?'; }
     subscribing ??= subscribeBus(
-      deps.config.DATABASE_URL,
+      url,
       (event: BusEvent) => {
+        busStatus.events += 1;
+        busStatus.lastEventAt = new Date().toISOString();
         const payload = `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
         for (const client of clients) {
           if (client.orgId !== event.orgId) continue;
@@ -33,10 +62,28 @@ export function registerSseRoutes(app: FastifyInstance, deps: AppDeps): void {
           client.write(payload);
         }
       },
-      (err) => deps.logger.warn({ err: err.message }, 'sse bus error'),
-    ).then((sub) => {
-      subscription = sub;
-    });
+      (err) => {
+        deps.logger.warn({ err: err.message }, 'sse bus error');
+        // The connection is gone: the next stream that opens listens afresh.
+        busStatus.listening = false;
+        busStatus.lastError = err.message.slice(0, 200);
+        void subscription?.close();
+        subscription = null;
+        subscribing = null;
+      },
+    ).then(
+      (sub) => {
+        subscription = sub;
+        busStatus.listening = true;
+        busStatus.since = new Date().toISOString();
+      },
+      (err: Error) => {
+        // A failed connect must not be remembered, or every later stream fails with it.
+        subscribing = null;
+        busStatus.lastError = `connect: ${err.message}`.slice(0, 200);
+        throw err;
+      },
+    );
     await subscribing;
   }
 
@@ -64,7 +111,9 @@ export function registerSseRoutes(app: FastifyInstance, deps: AppDeps): void {
       'access-control-allow-origin': allowedOrigin,
       vary: 'origin',
     });
-    reply.raw.write('retry: 3000\n\n');
+    // The platform ends this response about every 30s and the browser comes
+    // back after `retry`. Nothing is replayed, so the gap is kept short.
+    reply.raw.write('retry: 1000\n\n');
 
     const client: SseClient = {
       orgId: ctx.orgId,
@@ -74,11 +123,13 @@ export function registerSseRoutes(app: FastifyInstance, deps: AppDeps): void {
       end: () => reply.raw.end(),
     };
     clients.add(client);
+    busStatus.clients = clients.size;
     const heartbeat = setInterval(() => reply.raw.write(': hb\n\n'), 25_000);
 
     req.raw.on('close', () => {
       clearInterval(heartbeat);
       clients.delete(client);
+      busStatus.clients = clients.size;
     });
     return reply;
   });

@@ -22,7 +22,7 @@ This document covers the Platform.
 
 ```
 ┌─────────────────────────────┐
-│  apps/web (Next.js, Vercel) │  UI: dialer, inbox, reports, admin
+│  apps/web (Next.js)         │  UI: dialer, inbox, reports, admin
 │  @telnyx/webrtc 2.x         │  WebRTC media goes browser ⇄ Telnyx directly
 └──────────────┬──────────────┘
                │ HTTPS (JWT)  + SSE/WebSocket for realtime state
@@ -136,7 +136,7 @@ Outbound browser call ("click Call" on a lead):
 3. Telnyx hits our TeXML App voice URL `POST /twiml/outbound-dial`. Server validates signature, loads the call, marks it `initiated`, records the rep as the room's `agent` participant, enqueues the job that dials the seller, and responds with `<Dial><Conference record="record-from-start" statusCallback=…>talkr-{callId}</Conference></Dial>`. The browser joins a **room**, not a two-leg bridge, because hold / add call / merge / transfer are all participant operations and a bridge has no third party (see [telephony-events.md §9](telephony-events.md)). `CALL_CONTROL_MODE=bridge` restores the original `<Dial><Number>`.
 3b. The worker's `conference-dial-customer` job adds the seller to the room via the provider's participant API. It runs one hop later on purpose: the carrier is blocking the live call on step 3's response, and call-control paths make no provider REST calls (§1 of telephony-events.md).
 4. TeXML status callbacks (parent and child leg) flow through ingestion → worker → state machine: `initiated → ringing → in_progress → completed/no_answer/busy/failed/canceled`, with `ringing_at/answered_at/ended_at` timestamps.
-5. On disconnect the web app shows the wrap-up screen; `POST /v1/calls/:id/disposition` stores disposition + notes + follow-up, updates the lead, enqueues `podio.sync-call-activity`.
+5. The call files its own disposition (`services/auto-disposition.ts`); a CRM or rep can set one instead. `POST /v1/calls/:id/disposition` stores disposition + notes + follow-up, updates the lead, enqueues `podio.sync-call-activity`.
 6. `recording-status` webhook (async, possibly late) creates/updates the `recordings` row; a fetch job mirrors media to object storage (Supabase Storage bucket) and enqueues transcription (Phase 8).
 7. A reconciliation job fetches the call from the provider REST API ~2 minutes after completion and diffs duration/status/price against our record; mismatches are flagged in `reconciliation_mismatches` for the data-integrity dashboard.
 8. The Podio job posts exactly **one** activity comment per call (rep, direction, duration, disposition, recording link) — never a stream of low-level events.
@@ -145,7 +145,7 @@ Inbound calls are accepted from Phase 1 onward at the ingestion layer (raw event
 
 ## 7. Realtime to the browser
 
-v1: Server-Sent Events (`GET /v1/events/stream`) pushing per-user call-state changes (call status, recording state, wrap-up trigger). SSE is trivially proxyable, reconnect-friendly (Last-Event-ID), and enough for call-state UX. Upgrade path: WebSocket fan-out or Supabase Realtime when the floor view (Phase 6) needs org-wide fan-out.
+v1: Server-Sent Events (`GET /v1/events/stream`) pushing per-user call-state changes (call status, recording state). SSE is trivially proxyable, reconnect-friendly (Last-Event-ID), and enough for call-state UX. Upgrade path: WebSocket fan-out or Supabase Realtime when the floor view (Phase 6) needs org-wide fan-out.
 
 The **media** path never touches our server in v1 — WebRTC flows browser ⇄ Telnyx. Media Streams (Phase 8 live AI) will terminate on a dedicated WebSocket service, not the API server, per the "don't run media through infra that can't hold sockets" rule.
 

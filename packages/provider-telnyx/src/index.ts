@@ -158,11 +158,16 @@ export interface TelnyxRestOverrides {
   credentialStore?: TelnyxCredentialStore;
   /** Injected transport, for tests and for tracing. */
   fetchImpl?: typeof fetch;
+  /** How long one REST request may take before it is abandoned (default 8 s). */
+  requestTimeoutMs?: number;
   /** How the adapter waits between polls of an asynchronous order; tests make it instant. */
   wait?: (ms: number) => Promise<void>;
 }
 
-/** Thrown for non-2xx REST responses so callers can branch on status. */
+/** Telnyx answers a dial in well under a second; past this the request is hung. */
+const REQUEST_TIMEOUT_MS = 8_000;
+
+/** Thrown for non-2xx REST responses (and a timeout, as 408) so callers can branch on status. */
 export class TelnyxApiError extends Error {
   constructor(
     readonly status: number,
@@ -242,7 +247,10 @@ export class TelnyxVoiceProvider implements VoiceProvider, MessagingProvider, Nu
   }
 
   private get http(): typeof fetch {
-    return this.overrides.fetchImpl ?? globalThis.fetch;
+    // Called as a plain function: Cloudflare Workers reject the global fetch
+    // when it is invoked as a method of another object ("Illegal invocation").
+    const doFetch = this.overrides.fetchImpl ?? globalThis.fetch;
+    return (input, init) => doFetch(input, init);
   }
 
   private async request(
@@ -264,8 +272,21 @@ export class TelnyxVoiceProvider implements VoiceProvider, MessagingProvider, Nu
       headers['content-type'] = 'application/x-www-form-urlencoded';
       body = new URLSearchParams(init.form).toString();
     }
-    const res = await this.http(url, { method: init.method, headers, body });
-    return { status: res.status, text: await res.text() };
+    // A request Telnyx never answers must not hold a dial open. Every call
+    // through here is a small JSON or form request (media is fetched
+    // elsewhere), so one limit covers them all. A timeout is thrown as a 408
+    // TelnyxApiError: callers already treat that type as "the carrier said no".
+    const timeoutMs = this.overrides.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
+    try {
+      const res = await this.http(url, { method: init.method, headers, body, signal: AbortSignal.timeout(timeoutMs) });
+      return { status: res.status, text: await res.text() };
+    } catch (err) {
+      const name = (err as { name?: string })?.name;
+      if (name === 'TimeoutError' || name === 'AbortError') {
+        throw new TelnyxApiError(408, '', `Telnyx ${init.method} ${url} timed out after ${timeoutMs}ms`);
+      }
+      throw err;
+    }
   }
 
   private async requestJson<T>(
@@ -604,6 +625,34 @@ export class TelnyxVoiceProvider implements VoiceProvider, MessagingProvider, Nu
     });
   }
 
+  /** Hold a leg open and silent: a rep's browser waiting for a session line to answer. */
+  buildParkResponse(seconds: number): CallControlResponse {
+    return { contentType: CONTENT_TYPE, body: texml(el('Pause', { length: seconds }), el('Hangup')) };
+  }
+
+  /**
+   * Listen to a machine's greeting until it has been quiet for
+   * `silenceSeconds`, then fetch `actionUrl` (which plays the recording).
+   * `<Record>` is the verb with a silence timer; what it records is thrown
+   * away. `playBeep` defaults to true and would put a tone of ours on the
+   * seller's voicemail, so it is off.
+   */
+  buildGreetingWaitResponse(params: { actionUrl: string; silenceSeconds: number; maxSeconds: number }): CallControlResponse {
+    return {
+      contentType: CONTENT_TYPE,
+      body: texml(
+        el('Record', {
+          playBeep: false,
+          timeout: params.silenceSeconds,
+          maxLength: params.maxSeconds,
+          action: params.actionUrl,
+          method: 'POST',
+        }),
+        el('Redirect', { method: 'POST' }, escapeInner(params.actionUrl)),
+      ),
+    };
+  }
+
   /** AMD voicemail drop: play the rep's recording, or say the org-configured message, then hang up. */
   buildVoicemailDropResponse(message: string, audioUrl?: string | null): CallControlResponse {
     return { contentType: CONTENT_TYPE, body: texml(greetingEl(message, audioUrl ?? undefined), el('Hangup')) };
@@ -685,7 +734,7 @@ export class TelnyxVoiceProvider implements VoiceProvider, MessagingProvider, Nu
 
   async createCall(params: CreatePstnCallParams): Promise<{ providerCallId: string }> {
     if (this.overrides.createCall) return this.overrides.createCall(params);
-    const form: Record<string, string> = {
+    const form: Record<string, string | boolean> = {
       From: params.from,
       To: params.to,
       Url: params.answerUrl,
@@ -700,6 +749,14 @@ export class TelnyxVoiceProvider implements VoiceProvider, MessagingProvider, Nu
     if (params.machineDetection) {
       form.MachineDetection = params.machineDetection === 'enable' ? 'Enable' : 'DetectMessageEnd';
       if (params.machineDetectionTimeoutMs) form.MachineDetectionTimeout = String(params.machineDetectionTimeoutMs);
+      if (params.machineDetectionMode === 'premium') form.DetectionMode = 'Premium';
+      // Without this Telnyx holds `Url` until detection decides: the person
+      // who answered hears nothing for as long as that takes.
+      if (params.asyncAmdStatusCallbackUrl) {
+        form.AsyncAmd = true;
+        form.AsyncAmdStatusCallback = params.asyncAmdStatusCallbackUrl;
+        form.AsyncAmdStatusCallbackMethod = 'POST';
+      }
     }
     // Creating a call is the v2 surface, so JSON against the TeXML app. `To`
     // may be a SIP URI (`sip:gencred…@sip.telnyx.com`) — that is how the

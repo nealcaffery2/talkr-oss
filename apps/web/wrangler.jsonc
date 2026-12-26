@@ -1,0 +1,14 @@
+// Talkr web app (the dialer and marketing site) on Cloudflare Workers through OpenNext.
+// Build and deploy from apps/web: npm run cf:deploy
+// NEXT_PUBLIC_API_URL is read at build time; set it in the shell (see package.json cf:build).
+{
+  "name": "talkr-web",
+  "main": ".open-next/worker.js",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "workers_dev": true,
+  "assets": { "directory": ".open-next/assets", "binding": "ASSETS" },
+  // Your own domain (its zone must be on this Cloudflare account). Until then the app answers on workers.dev.
+  // "routes": [{ "pattern": "talkr.example.com", "custom_domain": true }],
+  "observability": { "enabled": true }
+}

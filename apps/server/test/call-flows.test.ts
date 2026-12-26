@@ -5,7 +5,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { eq, sql } from 'drizzle-orm';
+import { eq, inArray, sql } from 'drizzle-orm';
 import { schema } from '@talkr/db';
 import { authHeader, createTestContext, webhookPost, type TestContext, rungUsers } from './helpers.js';
 import { provisionBrowserCredentials } from '../src/services/provision.js';
@@ -89,7 +89,7 @@ describe('ring-all', () => {
 
   it('one rep’s browser answering busy does not end the call the others are still ringing on', async () => {
     // 2026-10-27 20:54: Morgan's softphone was on another call and rejected the
-    // fork with 486; the inbound call was marked busy and ended, then David
+    // fork with 486; the inbound call was marked busy and ended, then a teammate
     // answered into a call already recorded as over.
     const { voiceStatus } = await import('./fixtures/texml.js');
     await saveFlow({ version: 2, start: 'all', nodes: { all: { type: 'ring', strategy: 'all', targets: [{ kind: 'everyone' }], timeout_seconds: 20, no_answer: null } } });
@@ -231,6 +231,82 @@ describe('simulator', () => {
 
     const bad = await ctx.app.inject({ method: 'POST', url: `/v1/numbers/${flowNumberId}/routing/simulate`, headers: admin, payload: { flow: { version: 2, start: 'x', nodes: {} } } });
     expect(bad.json()).toMatchObject({ valid: false });
+  });
+});
+
+describe('line owner with a stale heartbeat', () => {
+  const OVERFLOW = '+12145559557';
+
+  async function restore(extraUserId?: string) {
+    await ctx.dbh.db.update(schema.phoneNumbers).set({ assignedUserId: null, overflowToE164: null }).where(eq(schema.phoneNumbers.id, flowNumberId));
+    const ids = [ctx.seed.repId, bellaId, ctx.seed.adminId];
+    await ctx.dbh.db.update(schema.agentPresence).set({ status: 'available', lastSeenAt: new Date() }).where(inArray(schema.agentPresence.userId, ids));
+    if (extraUserId) {
+      await ctx.dbh.db.update(schema.users).set({ status: 'disabled' }).where(eq(schema.users.id, extraUserId));
+    }
+  }
+
+  it('rings the owner for the step time, skips a stale teammate, then hands off to the AI line', async () => {
+    await ctx.dbh.db.update(schema.phoneNumbers).set({ assignedUserId: ctx.seed.repId, overflowToE164: OVERFLOW }).where(eq(schema.phoneNumbers.id, flowNumberId));
+    const stale = new Date(Date.now() - 10 * 60_000);
+    await ctx.dbh.db.update(schema.agentPresence).set({ status: 'offline', lastSeenAt: stale }).where(inArray(schema.agentPresence.userId, [ctx.seed.repId, bellaId]));
+    await ctx.dbh.db.update(schema.agentPresence).set({ status: 'available', lastSeenAt: new Date() }).where(eq(schema.agentPresence.userId, ctx.seed.adminId));
+    try {
+      expect((await saveFlow({
+        version: 2,
+        start: 'ring',
+        nodes: {
+          ring: { type: 'ring', strategy: 'all', targets: [{ kind: 'everyone' }], timeout_seconds: 18, no_answer: 'vm' },
+          vm: { type: 'voicemail' },
+        },
+      })).statusCode).toBe(200);
+
+      const res = await webhookPost(ctx, '/twiml/inbound', inbound('CA_owner_stale'));
+      expect(res.statusCode).toBe(200);
+      const rung = await rungUsers(ctx, res.body);
+      // Rep's heartbeat is 10 minutes old and says offline. They own the line, so their
+      // softphone is still dialled. Bella is just as stale and is not the owner.
+      expect(rung).toContain(ctx.seed.repId);
+      expect(rung).not.toContain(bellaId);
+      expect(rung).toContain(ctx.seed.adminId);
+      expect(res.body).toContain('timeout="18"');
+      expect(res.body).not.toContain(OVERFLOW);
+
+      const next = await webhookPost(ctx, flowPath(res.body), { CallSid: 'CA_owner_stale', CallStatus: 'in-progress', DialCallStatus: 'no-answer' });
+      expect(next.statusCode).toBe(200);
+      expect(next.body).toContain(`${OVERFLOW}</Number>`);
+      expect(next.body).not.toContain('<Record');
+    } finally {
+      await restore();
+    }
+  });
+
+  it('an owner with no registered credential fails fast into the overflow, with no ring to wait on', async () => {
+    const ghost = (await ctx.dbh.db.insert(schema.users).values({
+      orgId: ctx.seed.orgId,
+      email: 'ghost-owner@test-org.test',
+      displayName: 'Ghost Owner',
+      role: 'rep',
+      authUserId: 'auth-ghost-owner',
+    }).returning())[0]!;
+    await ctx.dbh.db.update(schema.phoneNumbers).set({ assignedUserId: ghost.id, overflowToE164: OVERFLOW }).where(eq(schema.phoneNumbers.id, flowNumberId));
+    try {
+      expect((await saveFlow({
+        version: 2,
+        start: 'ring',
+        nodes: {
+          ring: { type: 'ring', strategy: 'all', targets: [{ kind: 'user', user_id: ghost.id }], timeout_seconds: 30, no_answer: 'vm' },
+          vm: { type: 'voicemail' },
+        },
+      })).statusCode).toBe(200);
+      const res = await webhookPost(ctx, '/twiml/inbound', inbound('CA_owner_nocred'));
+      expect(res.statusCode).toBe(200);
+      // Nothing is registered to dial, so the caller is not parked on a Sip for 30s.
+      expect(res.body).not.toContain('<Sip');
+      expect(res.body).toContain(`${OVERFLOW}</Number>`);
+    } finally {
+      await restore(ghost.id);
+    }
   });
 });
 

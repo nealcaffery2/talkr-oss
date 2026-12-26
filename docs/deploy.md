@@ -10,6 +10,7 @@ names below are placeholders.
 | Postgres | a Supabase project (`your-talkr-project`) or any Postgres 16 | all migrations applied, a dedicated `talkr_api` role |
 | API + worker | a Vercel project (root `apps/server`) → `https://api.talkr.example.com` | one function + a per-minute cron tick (`src/serverless.ts`, `vercel.json`) |
 | Web | a Vercel project (root `apps/web`) → `https://app.talkr.example.com` | marketing site at `/`, workspace at `/dialer` |
+| Cloudflare instead of Vercel | `apps/server/wrangler.jsonc`, `apps/web/wrangler.jsonc` | the API in one Durable Object plus a per-minute cron ([SETUP.md 7.3](../SETUP.md#73-api-on-cloudflare-workers)) |
 | Extension | built from `apps/extension/talkr-voice` (`npm run build` → `dist/`), loaded unpacked | points at the API above |
 | Carrier | `VOICE_PROVIDER=none` | no calls or texts until the Telnyx variables are added |
 
@@ -19,7 +20,7 @@ inline on the request that the carrier is blocking on: the seller is dialed into
 conference room from `/twiml/outbound-dial` itself (docs/telephony-events.md §9.1), the
 inbound router answers synchronously, and the parallel dialer REST-dials from the
 session request. What the tick drains is reconciliation, recording mirrors, CRM sync,
-workflows, campaign auto-advance after wrap-up, and the fallback for any of the inline
+workflows, campaign auto-advance after the call is dispositioned, and the fallback for any of the inline
 dials that failed — work that can settle within a minute without a human noticing. When
 diagnosing "the call took too long to ring", the tick is the first thing to rule out: if
 ringing depends on it, that is the bug.
@@ -177,5 +178,5 @@ TeXML app, messaging profile, numbers, 10DLC) is in **telnyx-setup.md**.
 
 1. Seed org + rep (`npm run seed -w apps/server` against prod DB, or SQL), map the rep's `auth_user_id` to a Supabase Auth user.
 2. Sign in on the web app, Enable softphone, call a real test phone.
-3. Verify after hang-up: call row terminal with duration; `call_events` timeline complete; dual-channel recording row `completed`; wrap-up saved; reconcile job ran clean (`/v1/admin/mismatches` empty for the call).
+3. Verify after hang-up: call row terminal with duration; `call_events` timeline complete; dual-channel recording row `completed`; outcome filed; reconcile job ran clean (`/v1/admin/mismatches` empty for the call).
 4. Repeat 20×; then run the inbound path (call the platform number → rep's browser rings → decline → voicemail lands).

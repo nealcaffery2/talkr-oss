@@ -12,6 +12,8 @@ import { and, eq, gt, lt, sql } from 'drizzle-orm';
 import { enqueueJob, publishBusEvent, schema, type DbLike } from '@talkr/db';
 import type { JobHandler } from './handlers.js';
 import { repTalkRatio, summarizeTranscript, transcribeAudio } from '../services/transcription.js';
+import { applyAutoDisposition } from '../services/auto-disposition.js';
+import { callHadConversation, type AiCallOutcome } from '@talkr/core';
 
 type TranscriptPatch = Partial<typeof schema.transcripts.$inferInsert>;
 
@@ -47,6 +49,11 @@ export const transcribeRecording: JobHandler = async (deps, job) => {
       .limit(1)
   )[0];
   if (existing?.status === 'completed') return; // idempotent re-run
+  // Nobody answered, or a machine did: no transcript, no notes, no Deepgram bill.
+  if (!callHadConversation({ status: call.status, raw: (call.raw ?? null) as Record<string, unknown> | null })) {
+    logger.info({ recordingId, callId: call.id, status: call.status }, 'transcribe-recording skipped: no conversation');
+    return;
+  }
 
   const base = { orgId: recording.orgId, callId: recording.callId, recordingId: recording.id };
   const notify = async (status?: string): Promise<void> => {
@@ -175,6 +182,12 @@ export const transcribeRecording: JobHandler = async (deps, job) => {
       }
     });
     await notify('completed');
+    // The model heard how it went: that is the call's disposition, unless one is already set.
+    if (typeof ai.outcome === 'string') {
+      await applyAutoDisposition(dbh, call.id, { ai: ai.outcome as AiCallOutcome }).catch((err) =>
+        logger.warn({ callId: call.id, err: (err as Error).message }, 'auto disposition failed'),
+      );
+    }
     logger.info(
       { recordingId, callId: call.id, segments: result.segments.length, durationSeconds: result.durationSeconds },
       'recording transcribed',

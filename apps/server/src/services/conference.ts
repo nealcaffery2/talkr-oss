@@ -85,6 +85,163 @@ export async function loadControllableCall(
   return { call, participants };
 }
 
+// ---------------------------------------------------------------------------
+// Room on demand
+// ---------------------------------------------------------------------------
+
+/** Where a bridged call's two legs are sent to meet in the call's room. */
+export function joinRoomUrl(config: Config, callId: string, as: 'agent' | 'customer'): string {
+  return `${config.PUBLIC_BASE_URL}/twiml/join-room?call=${encodeURIComponent(callId)}&as=${as}`;
+}
+
+/** The room a bridged call was moved into, if it was. */
+export function promotedRoom(call: Pick<CallRow, 'raw'>): string | null {
+  const room = (call.raw as { promotedRoom?: unknown } | null)?.promotedRoom;
+  return typeof room === 'string' && room ? room : null;
+}
+
+/**
+ * Make sure the call has a room with the rep and the customer recorded in it,
+ * so transfer and monitoring have something to act on.
+ *
+ * Hand-dialed outbound calls already live in a room. Inbound ring groups and
+ * dialer winners are a plain `<Dial>` bridge (caller = parent leg, rep's
+ * browser = child leg) with no room at all, which is why transfer answered
+ * `no_customer` and monitoring `no_agent` on most calls (2026-11-13). Here the
+ * both legs are redirected into the room, the customer's first. Telnyx is not
+ * Twilio here: redirecting only the rep's (child) leg made it hang the
+ * customer up without ever requesting the `<Dial>` action, which dropped the
+ * caller on both transfers tried on 2026-11-18. A leg that is itself
+ * redirected keeps going (live-checked 2026-11-20), so the customer is safe
+ * whatever happens to the rep's leg; if that leg does not make it, the rep's
+ * browser is rung back into the room.
+ */
+/** How long the rep's leg gets to arrive in the room before it is rung back. */
+export const ROOM_JOIN_POLLS = 12;
+const ROOM_JOIN_POLL_MS = 400;
+
+export async function ensureRoom(deps: ControlDeps, call: CallRow): Promise<void> {
+  const { dbh, provider, config } = deps;
+  if (isTerminal(call.status)) return;
+  const participants = await dbh.db
+    .select()
+    .from(schema.callParticipants)
+    .where(eq(schema.callParticipants.callId, call.id));
+  const room = conferenceRoomName(call.id);
+  const hasAgent = livePartiesWithRole(participants, 'agent').length > 0;
+  const hasCustomer = livePartiesWithRole(participants, 'customer').length > 0;
+  if (hasAgent && hasCustomer) return;
+
+  // Already a room (hand-dialed outbound): only the agent row can be missing,
+  // when the seller was dialed by the fallback job. The rep's leg is the call's own.
+  if (hasCustomer && call.direction === 'outbound' && call.providerCallId) {
+    await dbh.db
+      .insert(schema.callParticipants)
+      .values({
+        orgId: call.orgId,
+        callId: call.id,
+        roomName: room,
+        providerParticipantId: call.providerCallId,
+        role: 'agent',
+        state: 'joined',
+        joinedAt: new Date(),
+        userId: call.userId,
+        address: '',
+        label: 'You',
+      })
+      .onConflictDoNothing({ target: schema.callParticipants.providerParticipantId });
+    return;
+  }
+  if (promotedRoom(call)) return;
+
+  // A bridge: the rep's answered browser leg and the customer's leg.
+  const repLeg = (
+    await dbh.db
+      .select()
+      .from(schema.callLegs)
+      .where(and(
+        eq(schema.callLegs.callId, call.id),
+        eq(schema.callLegs.legRole, 'client'),
+        sql`${schema.callLegs.answeredAt} IS NOT NULL`,
+        sql`${schema.callLegs.endedAt} IS NULL`,
+      ))
+      .orderBy(sql`${schema.callLegs.answeredAt} DESC`)
+      .limit(1)
+  )[0];
+  const customerSid = call.providerCallId;
+  if (!repLeg || !customerSid || repLeg.providerCallId === customerSid) {
+    throw new ConferenceError('no_customer', 'call is not connected to a rep yet');
+  }
+
+  await dbh.db.execute(sql`
+    UPDATE calls SET raw = raw || jsonb_build_object('promotedRoom', ${room}::text)
+    WHERE id = ${call.id}`);
+  const now = new Date();
+  await dbh.db
+    .insert(schema.callParticipants)
+    .values([
+      {
+        orgId: call.orgId,
+        callId: call.id,
+        roomName: room,
+        providerParticipantId: repLeg.providerCallId,
+        role: 'agent',
+        state: 'joined',
+        joinedAt: now,
+        userId: call.userId,
+        address: '',
+        label: 'You',
+      },
+      {
+        orgId: call.orgId,
+        callId: call.id,
+        roomName: room,
+        providerParticipantId: customerSid,
+        role: 'customer',
+        state: 'joined',
+        joinedAt: now,
+        userId: null,
+        address: call.direction === 'inbound' ? call.fromNumber : call.toNumber,
+        label: call.direction === 'inbound' ? call.fromNumber : call.toNumber,
+      },
+    ])
+    .onConflictDoNothing({ target: schema.callParticipants.providerParticipantId });
+  await provider.redirectCall(customerSid, joinRoomUrl(config, call.id, 'customer'));
+  await provider.redirectCall(repLeg.providerCallId, joinRoomUrl(config, call.id, 'agent')).catch(() => undefined);
+  await journalControl(dbh, call, 'call.room_opened', { agentLeg: repLeg.providerCallId, customerLeg: customerSid });
+
+  // Participant REST needs the room's id, which exists once a leg is inside.
+  for (let i = 0; i < ROOM_JOIN_POLLS; i++) {
+    const parties = await provider.listParticipants(room).catch(() => []);
+    if (parties.length >= 2) return;
+    await new Promise((r) => setTimeout(r, ROOM_JOIN_POLL_MS));
+  }
+
+  // The customer is in the room and the rep's leg is not: ring the rep back in.
+  if (call.userId) {
+    const rep = await resolveTarget(dbh, provider, call.orgId, {
+      userId: call.userId,
+      consult: false,
+      endConferenceOnExit: true,
+      role: 'agent',
+    });
+    const added = await provider.addParticipant({
+      roomName: room,
+      callerId: call.fromNumber,
+      to: rep.address,
+      statusCallbackUrl: `${config.PUBLIC_BASE_URL}/webhooks/telnyx/voice-status?call=${call.id}&leg=party`,
+      endConferenceOnExit: true,
+    });
+    await dbh.db
+      .update(schema.callParticipants)
+      .set({ providerParticipantId: added.providerParticipantId, state: 'ringing', createdAt: new Date() })
+      .where(eq(schema.callParticipants.providerParticipantId, repLeg.providerCallId));
+    await journalControl(dbh, call, 'call.rep_rung_back', { agentLeg: added.providerParticipantId });
+    throw new ConferenceError('no_customer', 'Reconnecting you to the caller. Answer the ring, then try again.');
+  }
+  throw new ConferenceError('no_customer', 'the call did not move into a room in time');
+}
+
 function controlContext(call: CallRow, participants: ParticipantRow[]): ControlContext {
   return {
     callActive: !isTerminal(call.status),
@@ -273,6 +430,7 @@ export async function addParty(
   input: AddPartyInput,
 ): Promise<ParticipantRow> {
   const { dbh, provider, config } = deps;
+  await ensureRoom(deps, (await loadControllableCall(dbh, ctx, callId)).call);
   const { call, participants } = await loadControllableCall(dbh, ctx, callId);
   refuse(canAddParticipant(controlContext(call, participants)));
 
@@ -294,7 +452,7 @@ export async function addParty(
     roomName: room,
     callerId: call.fromNumber,
     to: target.address,
-    statusCallbackUrl: `${config.PUBLIC_BASE_URL}/webhooks/telnyx/voice-status?${q}&leg=other`,
+    statusCallbackUrl: `${config.PUBLIC_BASE_URL}/webhooks/telnyx/voice-status?${q}&leg=party`,
     endConferenceOnExit: input.endConferenceOnExit,
   });
 
@@ -424,6 +582,7 @@ export async function transferCall(
   input: TransferInput,
 ): Promise<ParticipantRow> {
   const { dbh, provider } = deps;
+  await ensureRoom(deps, (await loadControllableCall(dbh, ctx, callId)).call);
   const { call, participants } = await loadControllableCall(dbh, ctx, callId);
   refuse(canTransfer(controlContext(call, participants)));
 
@@ -471,7 +630,27 @@ export async function completeTransfer(
   callId: string,
 ): Promise<void> {
   const { dbh, provider } = deps;
-  const { call, participants } = await loadControllableCall(dbh, ctx, callId);
+  let loaded: Awaited<ReturnType<typeof loadControllableCall>>;
+  try {
+    loaded = await loadControllableCall(dbh, ctx, callId);
+  } catch (err) {
+    // Already handed over: the call is the teammate's now, and this rep's
+    // leg has left it. A second Complete is the state it asked for.
+    if (err instanceof ConferenceError && err.code === 'forbidden') {
+      const gone = await dbh.db
+        .select({ id: schema.callParticipants.id })
+        .from(schema.callParticipants)
+        .where(and(
+          eq(schema.callParticipants.callId, callId),
+          eq(schema.callParticipants.userId, ctx.userId),
+          eq(schema.callParticipants.state, 'left'),
+        ))
+        .limit(1);
+      if (gone.length > 0) return;
+    }
+    throw err;
+  }
+  const { call, participants } = loaded;
   const room = conferenceRoomName(call.id);
 
   const held = participants.filter((p) => p.state === 'on_hold' && p.role === 'customer');
@@ -489,7 +668,22 @@ export async function completeTransfer(
   }
   await markState(dbh, agents.map((a) => a.id), 'left');
 
-  await journalControl(dbh, call, 'call.transfer_completed', { agentsDropped: agents.length });
+  // The teammate who took it is the call's rep from here on: their controls,
+  // their wrap-up, their busy status, their row for anyone monitoring.
+  const taker = participants.find((p) => p.role === 'teammate' && p.state !== 'left' && p.userId);
+  if (taker) {
+    await dbh.db
+      .update(schema.callParticipants)
+      .set({ role: 'agent' })
+      .where(eq(schema.callParticipants.id, taker.id));
+    await dbh.db.update(schema.calls).set({ userId: taker.userId }).where(eq(schema.calls.id, call.id));
+    // Now they are the rep: their hanging up ends the call like any rep's.
+    await provider
+      .updateParticipant(room, taker.providerParticipantId, { endConferenceOnExit: true })
+      .catch(() => undefined);
+  }
+
+  await journalControl(dbh, call, 'call.transfer_completed', { agentsDropped: agents.length, takenBy: taker?.userId ?? null });
   await publishControl(dbh, call);
 }
 
@@ -537,6 +731,14 @@ export async function startMonitoring(
   mode: MonitorMode,
 ): Promise<ParticipantRow> {
   const { dbh, provider } = deps;
+  const target0 = (
+    await dbh.db
+      .select()
+      .from(schema.calls)
+      .where(and(eq(schema.calls.id, callId), eq(schema.calls.orgId, ctx.orgId)))
+      .limit(1)
+  )[0];
+  if (target0 && target0.userId !== ctx.userId) await ensureRoom(deps, target0);
   const { call, agent, mine } = await loadMonitorableCall(dbh, ctx, callId);
   const room = conferenceRoomName(call.id);
   for (const old of mine) await provider.removeParticipant(room, old.providerParticipantId);

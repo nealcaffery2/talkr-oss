@@ -39,7 +39,8 @@ import {
   voicemailGreetingFor,
 } from '../services/inbound-routing.js';
 import { loadFlowFacts, voicemailGreeting } from '../services/call-flows.js';
-import { OVERFLOW_DIAL_TIMEOUT_SECONDS, buildOverflowNotice, loadOverflowRep, notifyOverflow } from '../services/overflow.js';
+import { joinsRoom, roomJoinTexml } from '../services/room-join.js';
+import { OVERFLOW_DIAL_TIMEOUT_SECONDS, buildOverflowNotice, flowShouldOverflow, loadOverflowRep, notifyOverflow } from '../services/overflow.js';
 
 const QUEUE_WAIT_PAUSE_SECONDS = 10;
 const QUEUE_MAX_CYCLES = 60; // hard backstop over max_wait_seconds
@@ -89,14 +90,24 @@ export function registerInboundTwimlRoutes(app: FastifyInstance, deps: AppDeps):
    * goes to voicemail instead (no overflow line, already overflowed, after hours).
    */
   async function renderNoAnswerOverflow(reply: FastifyReply, call: CallRow, number: NumberRow, reason: string): Promise<boolean> {
-    const to = overflowTarget(number, call.raw as { overflowTo?: unknown } | null, reason);
+    let to = overflowTarget(number, call.raw as { overflowTo?: unknown } | null, reason);
     if (!to) return false;
+    const notice = buildOverflowNotice(call, to, reason, await loadOverflowRep(dbh.db, call, number.assignedUserId));
+    const { redirect } = await notifyOverflow({ db: dbh.db, logger: app.log }, call.orgId, notice);
+    // The subscriber knows who is calling and may want another of the org's
+    // AI lines (a buyer to the buyer agent). Only a live line of this org that
+    // is not the one the caller dialled.
+    if (redirect && redirect !== to && redirect !== call.toNumber) {
+      const [line] = await dbh.db.select({ id: schema.phoneNumbers.id }).from(schema.phoneNumbers)
+        .where(and(eq(schema.phoneNumbers.orgId, call.orgId), eq(schema.phoneNumbers.phoneE164, redirect), eq(schema.phoneNumbers.status, 'active')))
+        .limit(1);
+      if (line) to = redirect;
+      else logger.warn({ callId: call.id, redirect: maskPhone(redirect) }, 'overflow redirect is not a live line of this org; kept the line default');
+    }
     await dbh.db.execute(sql`
       UPDATE calls SET raw = raw || jsonb_build_object('overflowTo', ${to}::text, 'overflowReason', ${reason}::text)
       WHERE id = ${call.id}`);
-    const notice = buildOverflowNotice(call, to, reason, await loadOverflowRep(dbh.db, call));
-    await journal(call, 'call.overflow', `${call.providerCallId}:overflow`, notice.data);
-    await notifyOverflow({ db: dbh.db, logger: app.log }, call.orgId, notice);
+    await journal(call, 'call.overflow', `${call.providerCallId}:overflow`, { ...notice.data, overflow_to: to, default_overflow_to: notice.data.overflow_to });
     const q = `call=${call.id}`;
     sendTwiml(
       reply,
@@ -166,12 +177,22 @@ export function registerInboundTwimlRoutes(app: FastifyInstance, deps: AppDeps):
   // Call flows (phone_numbers.ivr version 2 — packages/core/src/call-flow.ts)
   // -------------------------------------------------------------------------
 
-  async function flowFacts(call: CallRow, flow: CallFlow) {
+  async function flowFacts(call: CallRow, flow: CallFlow, lineOwnerUserId?: string | null) {
     const lead = call.leadId
       ? (await dbh.db.select({ owner: schema.leads.assignedUserId }).from(schema.leads).where(eq(schema.leads.id, call.leadId)).limit(1))[0]
       : undefined;
-    const tried = ((call.raw ?? {}) as { flowTried?: Record<string, string[]> }).flowTried ?? {};
+    const raw = (call.raw ?? {}) as { flowTried?: Record<string, string[]>; freedUserIds?: string[] };
+    const tried = raw.flowTried ?? {};
+    const dialedOwner = call.phoneNumberId
+      ? (await dbh.db.select({ userId: schema.phoneNumbers.assignedUserId }).from(schema.phoneNumbers).where(eq(schema.phoneNumbers.id, call.phoneNumberId)).limit(1))[0]?.userId
+      : null;
+    // The flow's own line when we were handed one (a company line covering a
+    // standby number, or a number_flow hop). Otherwise the number they dialled.
+    const owner = lineOwnerUserId === undefined ? dialedOwner : lineOwnerUserId;
+    const ringWhileBusy = [...new Set([...(dialedOwner ? [dialedOwner] : []), ...(owner ? [owner] : []), ...(raw.freedUserIds ?? [])])];
     return loadFlowFacts(dbh.db, call.orgId, {
+      ringWhileBusy,
+      lineOwnerUserId: owner,
       leadOwnerUserId: lead?.owner ?? null,
       // Touch history is one more query; only flows that ask for it pay it.
       lastContactPhone: flowUsesLastContact(flow) ? call.fromNumber : null,
@@ -190,6 +211,47 @@ export function registerInboundTwimlRoutes(app: FastifyInstance, deps: AppDeps):
       UPDATE calls SET raw = raw || jsonb_build_object('routedVia', 'last_contact', 'lastContact', ${JSON.stringify(ins.lastContact)}::jsonb)
       WHERE id = ${call.id} AND NOT (raw ? 'lastContact') RETURNING id`);
     return res.rows.length > 0;
+  }
+
+  /**
+   * The caller is calling back while a rep's dial to them is still up (it
+   * rang out to voicemail, a screener, or never connected for real): that
+   * dial is dead weight. Hang it up so the rep is free, and let the flow ring
+   * them for this call. On 2026-11-13 Sam's dial to a seller was still
+   * "answered" by her carrier when she called back, so he read as busy and
+   * the callback went to the team.
+   */
+  async function freeRepsDialingCaller(call: CallRow): Promise<void> {
+    const last10 = call.fromNumber.replace(/\D/g, '').slice(-10);
+    if (last10.length !== 10) return;
+    const dials = await dbh.db
+      .select()
+      .from(schema.calls)
+      .where(and(
+        eq(schema.calls.orgId, call.orgId),
+        eq(schema.calls.direction, 'outbound'),
+        sql`${schema.calls.endedAt} IS NULL`,
+        sql`${schema.calls.createdAt} > now() - interval '2 hours'`,
+        sql`right(regexp_replace(${schema.calls.toNumber}, '\\D', '', 'g'), 10) = ${last10}`,
+      ));
+    if (dials.length === 0) return;
+    const freed: string[] = [];
+    for (const dial of dials) {
+      const customers = await dbh.db
+        .select({ sid: schema.callParticipants.providerParticipantId })
+        .from(schema.callParticipants)
+        .where(and(eq(schema.callParticipants.callId, dial.id), eq(schema.callParticipants.role, 'customer'), sql`${schema.callParticipants.state} <> 'left'`));
+      const sids = [...new Set([dial.providerCallId, ...customers.map((c) => c.sid)].filter((x): x is string => !!x))];
+      for (const sid of sids) await provider.hangupCall(sid).catch((err: Error) => logger.warn({ callId: dial.id, err: err.message }, 'dangling dial not hung up'));
+      await journal(dial, 'call.ended_for_callback', `${dial.id}:callback:${call.id}`, { callbackCallId: call.id });
+      if (dial.userId) freed.push(dial.userId);
+    }
+    if (freed.length > 0) {
+      await dbh.db.execute(sql`
+        UPDATE calls SET raw = raw || jsonb_build_object('freedUserIds', ${JSON.stringify(freed)}::jsonb) WHERE id = ${call.id}`);
+      call.raw = { ...(call.raw as object), freedUserIds: freed };
+    }
+    logger.info({ callId: call.id, dials: dials.length }, 'callback hung up the rep dial still open to this caller');
   }
 
   async function reloadCall(id: string): Promise<CallRow> {
@@ -266,7 +328,7 @@ export function registerInboundTwimlRoutes(app: FastifyInstance, deps: AppDeps):
         // Nobody on this step has a softphone: same as nobody answering.
         const fresh = await reloadCall(call.id);
         const nextPath: FlowPathEntry[] = [];
-        const next = resumeFlow(flow, ins.node, { kind: 'dial', status: 'no-answer' }, await flowFacts(fresh, flow), nextPath);
+        const next = resumeFlow(flow, ins.node, { kind: 'dial', status: 'no-answer' }, await flowFacts(fresh, flow, number.assignedUserId), nextPath);
         return renderFlow(reply, fresh, number, flow, hops, next, nextPath);
       }
       case 'forward':
@@ -299,6 +361,9 @@ export function registerInboundTwimlRoutes(app: FastifyInstance, deps: AppDeps):
         return;
       }
       case 'voicemail': {
+        // Nobody picked up (or nobody was free): the line's AI overflow gets
+        // the caller before voicemail does, as on default routing (§11).
+        if (flowShouldOverflow(flow, path) && (await renderNoAnswerOverflow(reply, call, number, 'no_answer'))) return;
         const org = (await dbh.db.select().from(schema.organizations).where(eq(schema.organizations.id, call.orgId)).limit(1))[0];
         const greeting = await voicemailGreeting(dbh.db, {
           step: ins.greeting,
@@ -339,7 +404,7 @@ export function registerInboundTwimlRoutes(app: FastifyInstance, deps: AppDeps):
           nextPath.push({ node: ins.node, type: 'voicemail', detail: 'Hand-off target has no flow — voicemail' });
           return renderFlow(reply, call, number, flow, hops, { kind: 'voicemail', node: null, greeting: null, userId: null }, nextPath);
         }
-        const next = enterFlowNode(target.ivr, target.ivr.start, await flowFacts(call, target.ivr), nextPath);
+        const next = enterFlowNode(target.ivr, target.ivr.start, await flowFacts(call, target.ivr, target.assignedUserId), nextPath);
         return renderFlow(reply, call, target, target.ivr, hops + 1, next, nextPath);
       }
       case 'done':
@@ -497,6 +562,7 @@ export function registerInboundTwimlRoutes(app: FastifyInstance, deps: AppDeps):
     }
 
     await journal(call, 'call.routing_decided', `${CallSid}:routing:x`, context.decision);
+    if (inserted[0]) await freeRepsDialingCaller(call);
 
     if (flowNumber && isCallFlow(flowNumber.ivr)) {
       const flow = flowNumber.ivr;
@@ -516,7 +582,7 @@ export function registerInboundTwimlRoutes(app: FastifyInstance, deps: AppDeps):
         return reply;
       }
       const path: FlowPathEntry[] = [];
-      const ins = enterFlowNode(flow, flow.start, await flowFacts(call, flow), path);
+      const ins = enterFlowNode(flow, flow.start, await flowFacts(call, flow, flowNumber.assignedUserId), path);
       await renderFlow(reply, call, flowNumber, flow, 0, ins, path);
       logger.info({ callId: call.id, instruction: ins.kind, from: maskPhone(From) }, 'inbound call entered its flow');
       return reply;
@@ -573,6 +639,20 @@ export function registerInboundTwimlRoutes(app: FastifyInstance, deps: AppDeps):
     return reply;
   };
   app.post('/twiml/inbound', inboundVoice);
+
+  /** One side of a bridged call joining the call's room (services/conference.ts ensureRoom). */
+  app.post('/twiml/join-room', async (req, reply) => {
+    const handled = await receiveTwilioWebhook(deps, req, 'ivr-select', { enqueueProcessing: false });
+    if (!handled.valid) return reply.code(403).send('invalid signature');
+    const callId = handled.merged.call;
+    const call = callId ? (await dbh.db.select().from(schema.calls).where(eq(schema.calls.id, callId)).limit(1))[0] : undefined;
+    if (!call || call.endedAt) {
+      sendTwiml(reply, provider.buildHangupResponse());
+      return reply;
+    }
+    sendTwiml(reply, await roomJoinTexml({ dbh, provider, config }, call, handled.merged.as === 'customer' ? 'customer' : 'agent'));
+    return reply;
+  });
   inboundVoiceHandlers.set(app, inboundVoice);
 
   // -------------------------------------------------------------------------
@@ -587,6 +667,11 @@ export function registerInboundTwimlRoutes(app: FastifyInstance, deps: AppDeps):
 
     const { call: callId, num, node, start } = handled.merged;
     const call = callId ? (await dbh.db.select().from(schema.calls).where(eq(schema.calls.id, callId)).limit(1))[0] : undefined;
+    // The rep's leg was moved into a room (transfer, monitoring): the caller follows.
+    if (dialed && joinsRoom(call)) {
+      sendTwiml(reply, await roomJoinTexml({ dbh, provider, config }, call, 'customer'));
+      return reply;
+    }
     const number = call && num
       ? (await dbh.db.select().from(schema.phoneNumbers).where(and(eq(schema.phoneNumbers.id, num), eq(schema.phoneNumbers.orgId, call.orgId))).limit(1))[0]
       : undefined;
@@ -608,7 +693,7 @@ export function registerInboundTwimlRoutes(app: FastifyInstance, deps: AppDeps):
 
     const flow = number.ivr;
     const hops = Number(handled.merged.hops) || 0;
-    const facts = await flowFacts(call, flow);
+    const facts = await flowFacts(call, flow, number.assignedUserId);
     const path: FlowPathEntry[] = [];
     const ins = start
       ? enterFlowNode(flow, flow.start, facts, path)
@@ -743,6 +828,14 @@ export function registerInboundTwimlRoutes(app: FastifyInstance, deps: AppDeps):
 
     const status = handled.params.DialCallStatus;
     const callId = handled.merged.call;
+    if (callId) {
+      const moving = (await dbh.db.select().from(schema.calls).where(eq(schema.calls.id, callId)).limit(1))[0];
+      // The rep's leg was moved into a room (transfer, monitoring): the caller follows.
+      if (joinsRoom(moving)) {
+        sendTwiml(reply, await roomJoinTexml({ dbh, provider, config }, moving, 'customer'));
+        return reply;
+      }
+    }
     if (status === 'completed' || status === 'answered' || !callId) {
       sendTwiml(reply, provider.buildHangupResponse());
       return reply;

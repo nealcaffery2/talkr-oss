@@ -41,13 +41,32 @@ export async function loadFlowFacts(
     lastContactPhone?: string | null;
     tried?: Record<string, string[]>;
     available?: 'presence' | 'all' | { except: string[] };
+    /**
+     * Rung even while on a live call: the dialed number's own rep (their
+     * browser shows call waiting) and a rep whose dangling dial to this very
+     * caller was just hung up for the callback.
+     */
+    ringWhileBusy?: string[];
+    /**
+     * The line this flow is running for. Included in a ring that already
+     * names them even when their heartbeat is stale. Ignored unless they
+     * are still an active member.
+     */
+    lineOwnerUserId?: string | null;
   } = {},
 ): Promise<FlowFacts> {
   const now = opts.now ?? new Date();
-  const users = await db
+  // `organizations.settings.noInboundRingUserIds`: logins no inbound call may
+  // ring (the dialer E2E test user, whose headless browser declines anything
+  // it is offered). They still dial out.
+  const org = (await db.select({ settings: schema.organizations.settings }).from(schema.organizations).where(eq(schema.organizations.id, orgId)).limit(1))[0];
+  const noRing = (org?.settings as { noInboundRingUserIds?: unknown } | null)?.noInboundRingUserIds;
+  const skip = new Set(Array.isArray(noRing) ? noRing : []);
+  const users = (await db
     .select({ id: schema.users.id, personal: schema.users.personalPhoneE164 })
     .from(schema.users)
-    .where(and(eq(schema.users.orgId, orgId), eq(schema.users.status, 'active')));
+    .where(and(eq(schema.users.orgId, orgId), eq(schema.users.status, 'active'))))
+    .filter((u) => !skip.has(u.id));
   const members = await db
     .select({ teamId: schema.teamMembers.teamId, userId: schema.teamMembers.userId })
     .from(schema.teamMembers)
@@ -76,6 +95,7 @@ export async function loadFlowFacts(
           ))).map((r) => r.userId).filter((id): id is string => !!id)
       : [],
   );
+  const ringWhileBusy = new Set(opts.ringWhileBusy ?? []);
   const phones = new Map(users.map((u) => [u.id, u.personal]));
   const mode = opts.available ?? 'presence';
   // Every target's window fits inside the longest one; core filters per target.
@@ -87,9 +107,10 @@ export async function loadFlowFacts(
     everyone: users.map((u) => u.id),
     teams,
     leadOwnerUserId: opts.leadOwnerUserId && active.has(opts.leadOwnerUserId) ? opts.leadOwnerUserId : null,
+    lineOwnerUserId: opts.lineOwnerUserId && active.has(opts.lineOwnerUserId) ? opts.lineOwnerUserId : null,
     lastTouches,
     isAvailable: (id) =>
-      mode === 'all' ? active.has(id) : typeof mode === 'object' ? active.has(id) && !mode.except.includes(id) : isAvailable(presence.get(id), now) && !busy.has(id),
+      mode === 'all' ? active.has(id) : typeof mode === 'object' ? active.has(id) && !mode.except.includes(id) : isAvailable(presence.get(id), now) && (!busy.has(id) || ringWhileBusy.has(id)),
     lastRungAt: (id) => presence.get(id)?.lastRungAt?.getTime() ?? -1,
     personalPhone: (id) => phones.get(id) ?? null,
     tried: opts.tried ?? {},

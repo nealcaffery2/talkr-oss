@@ -157,6 +157,40 @@ export function smsSegments(body: string): { chars: number; segments: number; en
   };
 }
 
+const SMS_PLAIN: Record<string, string> = {
+  '‘': "'", '’': "'", '‚': "'", '‛': "'", '′': "'",
+  '“': '"', '”': '"', '„': '"', '″': '"',
+  '‐': '-', '‑': '-', '‒': '-', '…': '...', ' ': ' ',
+};
+
+/**
+ * Plain GSM-7 text for every outbound SMS. One emoji, check mark, bullet,
+ * curly quote or dash turns the whole text into 70-char UCS-2 segments
+ * (about 2.3x the cost), and markdown `**`/`#` is paid-for noise on a phone.
+ * Quotes and ellipses become ASCII, dashes and bullets become commas,
+ * accents drop, anything else outside GSM-7 is removed.
+ */
+export function plainSms(body: string): string {
+  const mapped = body
+    .replace(/\*\*(.+?)\*\*/g, '$1')
+    .replace(/^[ \t]*#{1,6}[ \t]+/gm, '')
+    .replace(/^[ \t]*[•·●▪‣⁃][ \t]*/gm, '')
+    .replace(/[ \t]*[–—―•·●▪][ \t]*/g, ', ');
+  const kept = [...mapped]
+    .map((c) => {
+      if (GSM7_BASIC.includes(c) || GSM7_EXT.includes(c)) return c;
+      if (SMS_PLAIN[c] !== undefined) return SMS_PLAIN[c];
+      const bare = c.normalize('NFD').replace(/[̀-ͯ]/g, '');
+      return [...bare].every((b) => GSM7_BASIC.includes(b)) ? bare : '';
+    })
+    .join('');
+  return kept
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/^[ \t]+|[ \t]+$/gm, '')
+    .replace(/ ,/g, ',')
+    .trim();
+}
+
 // ---------------------------------------------------------------------------
 // Wait math (docs/sequences.md §3) — pure, unit-tested
 // ---------------------------------------------------------------------------

@@ -43,6 +43,13 @@ export interface ChooseCallerIdOptions {
   user?: UserRow | null;
   /** A dialer session line: spread the rep's own lines instead of one default. */
   rotate?: boolean;
+  /**
+   * The carrier that will place the call. A line held at another carrier is
+   * refused as a caller ID (Telnyx answers 403), so it is not a candidate:
+   * rotation picks the least used line, and a line that can never dial stays
+   * the least used, so it took a line out of every batch.
+   */
+  carrier?: string | null;
 }
 
 const ROTATION_WINDOW_DAYS = 7;
@@ -66,7 +73,10 @@ export async function chooseCallerId(
   ctx: AuthContext,
   opts: ChooseCallerIdOptions = {},
 ): Promise<PhoneNumberRow | undefined> {
-  const active = (await listActiveNumbers(db, ctx.orgId)).filter((n) => !isAiLine(n));
+  const owned = (await listActiveNumbers(db, ctx.orgId)).filter((n) => !isAiLine(n));
+  const held = opts.carrier ? owned.filter((n) => n.provider === opts.carrier) : owned;
+  // None held at this carrier: behave as before rather than refuse the call here.
+  const active = held.length > 0 ? held : owned;
   if (active.length === 0) return undefined;
   const byId = new Map(active.map((n) => [n.id, n]));
 

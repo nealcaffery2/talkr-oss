@@ -13,6 +13,12 @@ export interface BusEvent {
   userId?: string;
   callId?: string;
   status?: string;
+  /**
+   * Only on `call.answered`: which side of the call picked up. `agent` is the
+   * rep's own browser leg, `customer` the person an outbound call was placed
+   * to. `call.updated` carries no leg and is unchanged.
+   */
+  leg?: 'agent' | 'customer';
   data?: Record<string, unknown>;
 }
 
@@ -42,6 +48,8 @@ export async function subscribeBus(
     }
   });
   client.on('error', (err) => onError?.(err));
+  // A connection the server or a pooler closed is as dead as one that errored; say so.
+  client.on('end', () => onError?.(new Error('bus connection ended')));
   await client.query(`LISTEN ${CHANNEL}`);
   return {
     close: async () => {

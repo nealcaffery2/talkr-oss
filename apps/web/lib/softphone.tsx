@@ -36,7 +36,7 @@ import { playSound } from './sounds';
  * laptop sleep); the provider re-registers on its own and the UI can say so.
  */
 export type DeviceState = 'uninitialized' | 'initializing' | 'ready' | 'offline' | 'error';
-export type LocalCallState = 'idle' | 'connecting' | 'ringing' | 'in_call' | 'wrapup';
+export type LocalCallState = 'idle' | 'connecting' | 'ringing' | 'in_call';
 
 export interface ActiveCall {
   record: CallDto;
@@ -69,7 +69,6 @@ interface SoftphoneContextValue {
   active: ActiveCall | null;
   incoming: IncomingCallInfo | null;
   serverStatus: string | null;
-  wrapupCallId: string | null;
   initDevice: () => Promise<void>;
   placeCall: (input: { to_number?: string; lead_id?: string; contact_id?: string; from_phone_number_id?: string }) => Promise<void>;
   /** Open the media leg for a call the server already created (Phase 5 dial sessions). */
@@ -79,7 +78,6 @@ interface SoftphoneContextValue {
   hangup: () => void;
   toggleMute: () => void;
   sendDigit: (digit: string) => void;
-  finishWrapup: () => void;
   authed: boolean;
 
   // ── Conference call control (docs/telephony-events.md §9) ─────────────────
@@ -252,7 +250,6 @@ export function SoftphoneProvider({ children }: { children: ReactNode }) {
   const [active, setActive] = useState<ActiveCall | null>(null);
   const [incoming, setIncoming] = useState<IncomingCallInfo | null>(null);
   const [serverStatus, setServerStatus] = useState<string | null>(null);
-  const [wrapupCallId, setWrapupCallId] = useState<string | null>(null);
   const [participants, setParticipants] = useState<ParticipantDto[]>([]);
   const [controlError, setControlError] = useState<string | null>(null);
   const [controlErrorCode, setControlErrorCode] = useState<string | null>(null);
@@ -573,8 +570,11 @@ export function SoftphoneProvider({ children }: { children: ReactNode }) {
         activeCallRef.current = null;
         releaseInput();
         if (wasLive) playSound('ended');
-        setCallState('wrapup');
-        setWrapupCallId(call.id);
+        // No wrap-up: Talkr dispositions the call itself (server services/auto-disposition.ts).
+        setActive(null);
+        setServerStatus(null);
+        setParticipants([]);
+        setCallState('idle');
       };
       leg.on('disconnect', onEnd);
       leg.on('cancel', onEnd);
@@ -645,13 +645,11 @@ export function SoftphoneProvider({ children }: { children: ReactNode }) {
       activeCallRef.current = null;
       releaseInput();
       if (wasLive) playSound('ended');
-      if (talkrCallId) {
-        setCallState('wrapup');
-        setWrapupCallId(talkrCallId);
-      } else {
-        setCallState('idle');
-        setActive(null);
-      }
+      // No wrap-up: Talkr dispositions the call itself (server services/auto-disposition.ts).
+      setActive(null);
+      setServerStatus(null);
+      setParticipants([]);
+      setCallState('idle');
     };
     leg.on('disconnect', onEnd);
     leg.on('cancel', onEnd);
@@ -678,14 +676,6 @@ export function SoftphoneProvider({ children }: { children: ReactNode }) {
 
   const sendDigit = useCallback((digit: string) => {
     activeCallRef.current?.sendDigits(digit);
-  }, []);
-
-  const finishWrapup = useCallback(() => {
-    setWrapupCallId(null);
-    setActive(null);
-    setServerStatus(null);
-    setCallState('idle');
-    setParticipants([]);
   }, []);
 
   // ── Conference call control ───────────────────────────────────────────────
@@ -1106,7 +1096,6 @@ export function SoftphoneProvider({ children }: { children: ReactNode }) {
       active,
       incoming,
       serverStatus,
-      wrapupCallId,
       initDevice,
       placeCall,
       connectExisting,
@@ -1115,7 +1104,6 @@ export function SoftphoneProvider({ children }: { children: ReactNode }) {
       hangup,
       toggleMute,
       sendDigit,
-      finishWrapup,
       authed,
       participants,
       onHold,
@@ -1149,7 +1137,7 @@ export function SoftphoneProvider({ children }: { children: ReactNode }) {
       stopMicMeter,
       refreshAudioDevices,
     }),
-    [deviceState, deviceError, carrier, callState, active, incoming, serverStatus, wrapupCallId, initDevice, placeCall, connectExisting, acceptIncoming, rejectIncoming, hangup, toggleMute, sendDigit, finishWrapup, authed, participants, onHold, merged, controlError, controlErrorCode, toggleHold, addParticipant, merge, dropParticipant, transfer, completeTransferFn, micPermission, requestMicPermission, inputDevices, outputDevices, activeInputDeviceId, activeOutputDeviceId, activeRingtoneDeviceId, outputSelectionSupported, selectInputDevice, selectOutputDevice, selectRingtoneDevice, testSpeaker, testRingtone, inputLevel, startMicMeter, stopMicMeter, refreshAudioDevices],
+    [deviceState, deviceError, carrier, callState, active, incoming, serverStatus, initDevice, placeCall, connectExisting, acceptIncoming, rejectIncoming, hangup, toggleMute, sendDigit, authed, participants, onHold, merged, controlError, controlErrorCode, toggleHold, addParticipant, merge, dropParticipant, transfer, completeTransferFn, micPermission, requestMicPermission, inputDevices, outputDevices, activeInputDeviceId, activeOutputDeviceId, activeRingtoneDeviceId, outputSelectionSupported, selectInputDevice, selectOutputDevice, selectRingtoneDevice, testSpeaker, testRingtone, inputLevel, startMicMeter, stopMicMeter, refreshAudioDevices],
   );
 
   return <SoftphoneContext.Provider value={value}>{children}</SoftphoneContext.Provider>;

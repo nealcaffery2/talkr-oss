@@ -262,7 +262,7 @@ describe('CTIA keywords: STOP / HELP / START', () => {
     });
     expect(res.statusCode).toBe(201);
     await ctx.runner.drain();
-    expect(ctx.sentMessages.at(-1)!.body).toBe('Welcome back — still interested?');
+    expect(ctx.sentMessages.at(-1)!.body).toBe('Welcome back, still interested?');
   });
 
   it('START does NOT clear an org-wide DNC (channel all) suppression', async () => {

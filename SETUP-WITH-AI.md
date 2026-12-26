@@ -27,10 +27,11 @@ they want.
 
 ## Questions to ask the human first
 
-Ask these in one message. None of them are secrets.
+Ask these in one message. None of them are secrets. If they ask what it will cost, answer from
+[the README](README.md#what-you-need-and-what-it-costs).
 
 1. Local only, or production too?
-2. Production: where will the API run (Docker host such as Fly.io/Railway/Render, or Vercel)? Where will the web app run?
+2. Production: where will the API run (Docker host such as Fly.io/Railway/Render, Cloudflare Workers, or Vercel)? Where will the web app run?
 3. Production: the API origin (for example `https://api.example.com`) and the web app origin (for example `https://app.example.com`).
 4. The organization name (for example `Your Company`), a URL slug (for example `your-company`), and the first owner's email and display name.
 5. Which optional parts: Telnyx calling, SMS, Google sign-in, Deepgram/Anthropic, Talkr Coach, CLOZR?
@@ -127,8 +128,8 @@ set -a; . apps/server/.env.local; set +a
 npm run seed -w apps/server
 ```
 
-Expected: a printed object listing 29 applied migrations
-(`0000_init.sql` … `0027_sequence_routing.sql`) and `orgId`, `adminId`,
+Expected: a printed object listing 31 applied migrations
+(`0000_init.sql` … `0029_no_answer_overflow.sql`) and `orgId`, `adminId`,
 `repId`, `phoneNumberId`, `contactId`, `leadId`. Running it a second time fails
 with `organizations_slug_unique`; that means the seed already ran, which is fine.
 
@@ -186,7 +187,7 @@ Needs the `talkr_platform_test` database from step 3.
 npm test
 ```
 
-Expected: ends with `Test Files  79 passed (79)` and `Tests  828 passed (828)`
+Expected: ends with `Test Files  102 passed (102)` and `Tests  1027 passed (1027)`
 (counts change as tests are added; zero failures is what matters). It takes
 about two minutes.
 
@@ -277,6 +278,9 @@ Vercel: create a project with root directory `apps/server`. Edit
 Ask the person to add `CRON_SECRET` (output of `openssl rand -hex 32`, which
 they run themselves) to the Vercel project's environment variables. The tick
 answers 503 without it and 401 to any caller without the matching bearer.
+
+Cloudflare Workers: follow [SETUP.md 7.3](SETUP.md#73-api-on-cloudflare-workers).
+The human writes the secrets file and runs `wrangler secret bulk` themselves.
 
 Check the tick refuses a caller without the secret:
 
@@ -427,24 +431,21 @@ openssl genrsa 2048 | openssl pkcs8 -topk8 -nocrypt -out "$HOME/talkr-extension-
 KEY=$(openssl rsa -in "$HOME/talkr-extension-key.pem" -pubout -outform DER | openssl base64 -A)
 EXT_ID=$(openssl rsa -in "$HOME/talkr-extension-key.pem" -pubout -outform DER | sha256sum | head -c 32 | tr 0-9a-f a-p)
 echo "$EXT_ID"
-node -e 'const fs=require("fs");const f="apps/extension/talkr-voice/public/manifest.json";const j=JSON.parse(fs.readFileSync(f,"utf8"));j.key=process.argv[1];const h=process.argv[2]+"/*";if(!j.host_permissions.includes(h))j.host_permissions.push(h);fs.writeFileSync(f,JSON.stringify(j,null,2)+"\n")' "$KEY" "https://api.example.com"
+node -e 'const fs=require("fs");const f="apps/extension/talkr-voice/public/manifest.json";const j=JSON.parse(fs.readFileSync(f,"utf8"));j.key=process.argv[1];fs.writeFileSync(f,JSON.stringify(j,null,2)+"\n")' "$KEY"
 cd apps/extension/talkr-voice
 npm install
-npm run package
+VITE_TALKR_API_URL=https://api.example.com VITE_TALKR_WEB_URL=https://talkr.example.com npm run package
 ls -la talkr-voice.zip dist/manifest.json
 cd ../../..
 ```
 
 On macOS replace `sha256sum` with `shasum -a 256`. Expected: a 32-letter ID
 using only `a` to `p` (the public key is not secret, so printing the ID is
-fine), and both files listed. Optionally set `DEFAULT_API_URL` in
-`apps/extension/talkr-voice/src/shared/session.ts` to `https://api.example.com`
-before `npm run package`, so reps do not have to enter it.
+fine), and both files listed. `VITE_TALKR_API_URL` sets the default
+API and adds it to the built manifest's `host_permissions`.
 
 Human: Chrome → `chrome://extensions` → Developer mode → Load unpacked →
 `apps/extension/talkr-voice/dist`. The card must show the same ID you printed.
-If the API URL was not baked in, open the popup → Advanced → API URL
-`https://api.example.com`.
 
 ### Step 17. Google sign-in (human in Google Cloud and Supabase)
 
@@ -554,7 +555,7 @@ Expected: all six `set`; `vercel dev` serves on `http://localhost:3000`.
 | Google popup: `redirect_uri_mismatch` | Extension ID differs from the registered URI | Compare `chrome://extensions` ID with step 16; the manifest `key` must be present |
 | `google_provider_disabled` | Google provider off in Supabase | Enable it |
 | `invalid_google_token` | Client ID not in Supabase's Authorized Client IDs | Add it |
-| Extension: "Can't reach the Talkr API" | Origin missing from `host_permissions` or wrong API URL | Re-run the step 16 manifest edit, rebuild, reload |
+| Extension: "Can't reach the Talkr API" | Origin missing from `host_permissions` or wrong API URL | Rebuild with `VITE_TALKR_API_URL` (step 16), reload |
 | Partner token 401 | Issuer mismatch, wrong JWKS/secret, email matches zero or two users, or anonymous token | Compare the token's `iss` with the configured issuer; add the rep on the Team page |
 
 ## Final checklist

@@ -274,6 +274,12 @@ async function applyCallEvent(
     let drives = true;
     if (call.direction === 'inbound' && isParentLeg && event.type === 'call.answered') {
       drives = false;
+    } else if (legRoleForRules === 'party') {
+      // A transfer target or added call ringing out, answering or hanging up
+      // is not the call ending: the customer is still in the room.
+      // Run as the call's truth leg, a teammate not picking up would end the
+      // call in our records mid-transfer.
+      drives = false;
     } else if (legRoleForRules === 'client') {
       if (event.type === 'call.answered') {
         drives = true;
@@ -285,7 +291,7 @@ async function applyCallEvent(
         // the caller's own leg is the truth leg, so a rep's browser answering
         // 486 while the other reps still ring never ends the call: on
         // 2026-10-27 20:54 one busy fork marked a ring-all call busy and
-        // ended a second before David answered it.
+        // ended a second before a teammate answered it.
         if (call.direction === 'inbound') {
           drives = false;
         } else {
@@ -378,6 +384,15 @@ async function applyCallEvent(
           payload: { callId: call.id },
           dedupeKey: `reconcile-call:${call.id}`,
           runAt: new Date(Date.now() + (ctx.reconcileDelayMs ?? 120_000)),
+          correlationId: call.correlationId,
+        });
+        // Nobody picks how it went: Talkr does, once the machine verdict and
+        // any voicemail drop have landed (services/auto-disposition.ts).
+        await enqueueJob(tx, {
+          jobType: 'auto-disposition',
+          payload: { callId: call.id },
+          dedupeKey: `auto-disposition:${call.id}`,
+          runAt: new Date(Date.now() + 30_000),
           correlationId: call.correlationId,
         });
         // Feed longest_idle queue fairness (docs/inbound-routing.md §9).
@@ -556,6 +571,11 @@ async function applyConferenceEvent(
         .onConflictDoNothing({ target: schema.callParticipants.providerParticipantId });
       return { outcome: 'applied', callId: call.id };
     }
+
+    // The rep's parked leg moves from one call's room to the next when a
+    // machine is let go. A late event from the room it left is not about the
+    // call it is on now.
+    if (row.callId !== call.id) return { outcome: 'ignored', callId: call.id };
 
     const change = reduceParticipantEvent(
       row.state as ParticipantState,

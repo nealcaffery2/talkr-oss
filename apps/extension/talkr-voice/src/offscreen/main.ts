@@ -110,6 +110,37 @@ async function ensureMic(): Promise<void> {
   }
 }
 
+/** Back to idle. */
+function finishWrapup(): void {
+  stopPolling();
+  patch({
+    phase: 'idle',
+    callId: null,
+    counterparty: null,
+    callerId: null,
+    direction: null,
+    startedAt: null,
+    muted: false,
+    onHold: false,
+    merged: false,
+    participants: [],
+    error: null,
+  });
+}
+
+/**
+ * The call ended. "Call ended" shows for a moment, then the phone is idle on
+ * its own: nobody picks how it went, Talkr dispositions the call itself
+ * (server services/auto-disposition.ts).
+ */
+function callEnded(): void {
+  patch({ phase: 'wrapup' });
+  const id = snapshot.callId;
+  setTimeout(() => {
+    if (snapshot.phase === 'wrapup' && snapshot.callId === id) finishWrapup();
+  }, 3_000);
+}
+
 function patch(next: Partial<CallSnapshot>): void {
   snapshot = { ...snapshot, ...next };
   // Nobody may be listening — every UI can be closed. That is not an error.
@@ -419,7 +450,7 @@ async function placeCall(toNumber: string): Promise<void> {
     ]);
     activeCall = leg;
     startPolling();
-    bindCall(leg, () => patch({ phase: 'wrapup' }));
+    bindCall(leg, callEnded);
     // A Cancel that landed as the leg came up found nothing to disconnect yet.
     if (cancelRequested) leg.disconnect();
   } catch (err) {
@@ -498,10 +529,8 @@ function acceptIncoming(): void {
       .catch(() => undefined);
   }
   bindCall(call, () =>
-    // With no Talkr record there is nothing to wrap up; leave nothing of the call behind either.
-    patch(
-      snapshot.callId ? { phase: 'wrapup' } : { phase: 'idle', counterparty: null, direction: null, startedAt: null },
-    ),
+    // With no Talkr record there is nothing to show; leave nothing of the call behind either.
+    snapshot.callId ? callEnded() : patch({ phase: 'idle', counterparty: null, direction: null, startedAt: null }),
   );
   call.accept();
 }
@@ -634,20 +663,7 @@ async function handle(command: Command): Promise<void> {
       }
       return;
     case 'finishWrapup':
-      stopPolling();
-      patch({
-        phase: 'idle',
-        callId: null,
-        counterparty: null,
-        callerId: null,
-        direction: null,
-        startedAt: null,
-        muted: false,
-        onHold: false,
-        merged: false,
-        participants: [],
-        error: null,
-      });
+      finishWrapup();
       return;
   }
 }

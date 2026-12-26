@@ -93,6 +93,13 @@ export interface CreatePstnCallParams {
   /** How long the carrier may take to decide human vs machine before it reports
    * what it has (`not_sure`) and runs the answer URL anyway. Carrier default 30s. */
   machineDetectionTimeoutMs?: number;
+  /** The carrier's audio-model detector instead of its timing rules. */
+  machineDetectionMode?: 'regular' | 'premium';
+  /**
+   * Run detection behind the call and post the verdict here, instead of
+   * holding `answerUrl` until it decides: whoever answers is connected at once.
+   */
+  asyncAmdStatusCallbackUrl?: string;
   timeoutSeconds?: number;
 }
 

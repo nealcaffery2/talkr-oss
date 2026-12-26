@@ -2,7 +2,7 @@
 
 /**
  * Campaigns + dial sessions (design 1c, docs/dialers.md §9). A session call
- * IS a normal call: the global CallBar/WrapUp handle in-call + disposition.
+ * IS a normal call: the global CallBar handles it; Talkr dispositions it itself.
  * This page lists campaigns as a hairline table, starts sessions, shows the
  * live session on near-black (the colour that carries the call everywhere in
  * the app), advances (explicit Next in power/parallel, auto-advance countdown

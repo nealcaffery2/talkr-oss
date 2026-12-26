@@ -69,6 +69,11 @@ describe('daily call cap', () => {
 });
 
 describe('SMS gate', () => {
+  // The seed makes this line the rep's default, and a default line is never capped.
+  beforeAll(async () => {
+    await t.dbh.db.update(schema.users).set({ defaultPhoneNumberId: null }).where(eq(schema.users.id, t.seed.repId));
+  });
+
   const send = (to: string) => t.app.inject({ method: 'POST', url: '/v1/messages', headers: rep, payload: { to_number: to, body: 'Hi from Your Company' } });
 
   it('sends normally with no registration snapshot (unknown is never a refusal)', async () => {
