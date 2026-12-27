@@ -42,8 +42,9 @@ If you are working with an AI coding assistant, hand it
 - Node.js 20 or later (`engines` in `package.json`; the Dockerfile uses `node:22-alpine`) and npm.
 - Postgres 16. Local for development; any managed Postgres for production.
 - A Supabase project for user sign-in (Supabase Auth). The database itself can be elsewhere.
-- A host for the API: anything that runs the root `Dockerfile` (Fly.io, Railway, Render, a VM) or Vercel (`apps/server/vercel.json`).
-- A host for the Next.js web app (`apps/web/vercel.json` targets Vercel).
+- A host for the API: anything that runs the root `Dockerfile` (Fly.io, Railway, Render, a VM), Cloudflare Workers (`apps/server/wrangler.jsonc`) or Vercel (`apps/server/vercel.json`).
+- A host for the Next.js web app (`apps/web/wrangler.jsonc` for Cloudflare, `apps/web/vercel.json` for Vercel).
+- What each account costs: [README](README.md#what-you-need-and-what-it-costs).
 - For calls and texts: a Telnyx account, verified and funded.
 - Optional: Deepgram and Anthropic API keys; a Google Cloud project for Google sign-in; Chrome 116 or later for the extension (`minimum_chrome_version`).
 - `zip` on your PATH for `npm run package` in the extension folder.
@@ -285,12 +286,43 @@ recording mirrors, CRM sync, workflows) settles within about a minute.
 - Put secrets in the Vercel project's environment variables. Redeploy after changing them.
 - Set `CRON_SECRET` to a random value of at least 16 characters (`openssl rand -hex 32`). Vercel sends it as `Authorization: Bearer <CRON_SECRET>` on the cron call, and `/internal/tick` refuses every other caller. Without it the tick answers 503 and the worker never runs.
 
-### 7.3 Web app
+### 7.3 API on Cloudflare Workers
 
-Deploy `apps/web` (for Vercel: root directory `apps/web`) with:
+Needs the Workers Paid plan. `apps/server/wrangler.jsonc` runs the whole API in
+one long-lived Durable Object and calls `/internal/tick` every minute.
+
+1. Apply the migrations from your machine, because the Worker has no SQL files.
+   With `DATABASE_URL` and the other production variables exported, run
+   `npm run start -w apps/server`, wait for it to listen, then stop it. Repeat
+   whenever a release adds files to `packages/db/migrations/`.
+2. Put the settings in a JSON file outside the repository, for example
+   `{"DATABASE_URL": "...", "PUBLIC_BASE_URL": "...", "WEB_ORIGIN": "...", "AUTH_JWT_SECRET": "...", "SUPABASE_URL": "...", "SUPABASE_ANON_KEY": "...", "VOICE_PROVIDER": "none", "CRON_SECRET": "..."}`.
+   `config/deployment.json` is not read on Cloudflare, so all of them are needed.
+3. Deploy, from `apps/server`:
+
+```bash
+npx wrangler login
+npx wrangler deploy --var BUILD_ID:$(date +%s)
+npx wrangler secret bulk /path/to/production.json
+npx wrangler deploy --var BUILD_ID:$(date +%s)   # a new BUILD_ID starts a fresh object with the secrets
+```
+
+`CRON_SECRET` is required (16 or more characters): without it the tick is
+refused and no background job runs. To use your own domain, uncomment `routes`.
+Set `DO_LOCATION_HINT` to the region nearest your database.
+
+### 7.4 Web app
+
+Deploy `apps/web` with this variable set at build time:
 
 ```
 NEXT_PUBLIC_API_URL=https://api.example.com
+```
+
+On Vercel, use root directory `apps/web`. On Cloudflare, from `apps/web`:
+
+```bash
+NEXT_PUBLIC_API_URL=https://api.example.com npm run cf:deploy
 ```
 
 The web app holds no provider secrets. Add its origin to the API's `WEB_ORIGIN`.
@@ -435,20 +467,27 @@ Keep the `.pem` file private. The public `key` in the manifest is what fixes the
 On macOS use `shasum -a 256` in place of `sha256sum`. Changing or removing the
 `key` changes the ID and breaks the Google redirect URI.
 
-### 9.2 Point it at your API
-
-- Add your API origin to `host_permissions` in `public/manifest.json`, for example `"https://api.example.com/*"`. The shipped list covers `http://localhost:4000`, `*.vercel.app`, `*.up.railway.app`, `*.fly.dev` and `*.onrender.com`; the extension cannot reach any other origin.
-- The default API URL is `DEFAULT_API_URL` in `src/shared/session.ts` (`https://api.talkr.example.com`). Change it before building, or have each rep set the API URL under **Advanced** on the sign-in screen.
-
-### 9.3 Build
+### 9.2 Build it for your server
 
 ```bash
 cd apps/extension/talkr-voice
 npm install
+export VITE_TALKR_API_URL=https://api.example.com   # default API, also added to the manifest's host_permissions
+export VITE_TALKR_WEB_URL=https://talkr.example.com # your web app, for "Forgot password?"
+export VITE_CLOZR_APP_URL=https://clozr.example.com/app # optional, if you run CLOZR
 npm run build          # typecheck + two vite builds into dist/
 npm run package        # build, then zip dist/ into talkr-voice.zip
-npm run package:store  # talkr-store.zip for the Chrome Web Store (manifest key removed)
 ```
+
+Nothing in the source needs editing. Reps can still set another API URL under
+**Advanced** on the sign-in screen, as long as `host_permissions` covers it. It
+already covers `http://localhost:4000`, `*.vercel.app`, `*.up.railway.app`,
+`*.fly.dev`, `*.onrender.com` and `*.workers.dev`.
+
+### 9.3 Chrome Web Store (optional)
+
+`npm run package:store` makes `talkr-store.zip` with the manifest `key` removed,
+which the store requires.
 
 ### 9.4 Load
 
@@ -594,7 +633,7 @@ reads "Signed in through CLOZR".
 
 1. `GET /health/deep`: `"ok":true`, `"provider":"telnyx"`.
 2. Sign in on the web app, open `/dialer`, enable the softphone, and call a phone you own.
-3. After hang-up, check the call row is terminal with a duration, `call_events` has the full timeline, a recording row is `completed`, and the wrap-up saved.
+3. After hang-up, check the call row is terminal with a duration, `call_events` has the full timeline, a recording row is `completed`, and its outcome is filed (a conversation can take up to 20 minutes).
 4. `GET /v1/admin/mismatches` has nothing for that call once reconciliation has run (`RECONCILE_DELAY_MS`, default 2 minutes).
 5. Call your Talkr number from that phone: the rep's browser rings. Decline it; voicemail is recorded.
 6. If SMS is set up: text the Talkr number and reply from `/messages`.
@@ -626,7 +665,7 @@ SELECT status, count(*) FROM jobs GROUP BY status;
 | Google: `google_provider_disabled` | Enable the Google provider in Supabase. |
 | Google: `invalid_google_token` | Client ID not in Supabase's Authorized Client IDs, or a nonce mismatch. Check the `detail` field. |
 | Google window shows `redirect_uri_mismatch` | The redirect URI in Google Cloud does not match `https://<extension-id>.chromiumapp.org/`. Check the ID on `chrome://extensions` and the manifest `key`. |
-| Extension: "Can't reach the Talkr API" | API origin missing from `host_permissions`, or wrong API URL under Advanced. Rebuild after editing the manifest. |
+| Extension: "Can't reach the Talkr API" | The build did not have `VITE_TALKR_API_URL`, or the API URL under Advanced is wrong. Rebuild (step 9.2) and reload. |
 | Partner token gets 401 | `iss` does not equal the configured issuer, the JWKS URL or secret is wrong, the email matches no Talkr user (or two), or the token is anonymous. |
 | Realtime updates do not arrive | `LISTEN/NOTIFY` through a transaction pooler. Use a direct or session connection for the long-running server. |
 | Transcript reads "not configured" | Set `DEEPGRAM_API_KEY`; for notes, `ANTHROPIC_API_KEY`. |

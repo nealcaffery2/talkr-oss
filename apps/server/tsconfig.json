@@ -1,4 +1,6 @@
 {
   "extends": "../../tsconfig.base.json",
-  "include": ["src", "test"]
+  "include": ["src", "test"],
+  // Uses the Workers runtime's own types, which clash with Node's. Checked by `wrangler deploy --dry-run`.
+  "exclude": ["src/cloudflare.ts"]
 }

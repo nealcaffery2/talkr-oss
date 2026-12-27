@@ -233,8 +233,9 @@ portal pieces exist.
 
 ## 9. Migrations
 
-The Vercel deployment does not run migrations at boot (see `deploy.md`). Apply
-any unapplied file in `packages/db/migrations/` by hand, and record it:
+The Docker and Vercel servers apply migrations when they boot. The Cloudflare
+Worker does not ([SETUP.md 7.3](../SETUP.md#73-api-on-cloudflare-workers)). If
+you apply a file from `packages/db/migrations/` by hand, record it:
 
 ```sql
 INSERT INTO _talkr_migrations (name) VALUES ('0011_telephony_credentials.sql');

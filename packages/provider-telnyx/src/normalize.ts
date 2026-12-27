@@ -37,7 +37,9 @@ export type TelnyxEndpoint =
   | 'campaign-bridge-complete'
   | 'conference-status'
   | 'conference-join'
-  | 'amd-status';
+  | 'amd-status'
+  | 'campaign-vm-drop'
+  | 'agent-leg';
 
 type P = Record<string, string>;
 
@@ -103,7 +105,7 @@ function num(value: string | undefined): number | undefined {
 function callData(params: P): CanonicalCallEvent['data'] {
   return {
     talkrCallId: params.call || undefined,
-    legRole: params.leg === 'client' || params.leg === 'pstn' ? params.leg : undefined,
+    legRole: params.leg === 'client' || params.leg === 'pstn' || params.leg === 'party' ? params.leg : undefined,
     parentProviderCallId: params.ParentCallSid || undefined,
     from: params.From || undefined,
     to: params.To || undefined,
@@ -166,6 +168,10 @@ export function idempotencyKeyFor(endpoint: TelnyxEndpoint, params: P): string {
       return `telnyx:conference-join:${params.CallSid}`;
     case 'amd-status':
       return `telnyx:amd-status:${params.CallSid}:${params.AnsweredBy ?? 'x'}`;
+    case 'campaign-vm-drop':
+      return `telnyx:campaign-vm-drop:${params.CallSid}`;
+    case 'agent-leg':
+      return `telnyx:agent-leg:${params.CallSid}:${params.CallStatus}`;
   }
 }
 
@@ -282,6 +288,8 @@ export function normalizeTelnyxWebhook(endpoint: TelnyxEndpoint, params: P): Can
     case 'campaign-bridge-complete':
     case 'conference-join':
     case 'amd-status':
+    case 'campaign-vm-drop':
+    case 'agent-leg':
       // Call-control endpoints do their own synchronous state writes; the
       // async pipeline stores the raw delivery but emits nothing.
       return [];

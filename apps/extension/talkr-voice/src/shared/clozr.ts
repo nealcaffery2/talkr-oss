@@ -48,7 +48,7 @@ export const CLOZR_BRIDGE = {
 } as const;
 
 /** Where "Open in CLOZR" goes when no CLOZR tab is open. */
-export const CLOZR_APP_URL = 'https://clozr.example.com/app';
+export const CLOZR_APP_URL: string = import.meta.env?.VITE_CLOZR_APP_URL || 'https://clozr.example.com/app';
 
 /** What a CLOZR tab tells us about the rep it has signed in. */
 export interface ClozrSessionOffer {

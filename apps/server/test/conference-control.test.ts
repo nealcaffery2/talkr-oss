@@ -406,7 +406,9 @@ describe('transfer', () => {
     });
     expect(first.statusCode).toBe(200);
     expect(second.statusCode).toBe(200);
-    expect((await participants(callId)).filter((p) => p.role === 'agent' && p.state !== 'left')).toHaveLength(0);
+    // The rep is gone; the teammate who took it is the call's agent now.
+    const live = (await participants(callId)).filter((p) => p.role === 'agent' && p.state !== 'left');
+    expect(live.map((p) => p.userId)).toEqual([ctx.seed.adminId]);
   });
 
   it('refuses a teammate from another org', async () => {

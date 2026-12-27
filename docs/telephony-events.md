@@ -297,3 +297,25 @@ Not covered yet: parties added by the REST participant API carry their own
 alone in the room mid-transfer still hears the carrier default rather than the
 org's choice. Same setting, second knob — worth closing when transfers get
 their next pass.
+
+## 10. Stream events: who answered
+
+`GET /v1/events/stream` carries the bus (`packages/db/src/event-bus.ts`,
+`BusEvent`). Every event has `type`, `orgId`, and where they apply `userId`,
+`callId`, `status`, `data`.
+
+| Event | When | Payload |
+|---|---|---|
+| `call.updated` | any status change of a call (unchanged) | `{callId, status, data?}` |
+| `call.answered` | a leg of the call picked up | `{callId, leg: 'agent' \| 'customer'}` |
+
+`call.answered` is published by the `voice-status` webhook the moment the
+carrier reports a leg `in-progress`, before the status is applied, so it
+arrives ahead of the `call.updated` for the same answer. `leg` comes from the
+status callback URL: `agent` is the rep's browser leg (`leg=client`),
+`customer` is the person an outbound call was placed to (`leg=pstn`). Added
+parties, an inbound call's forward, and a campaign session's shared agent leg
+are not announced. Sent once per carrier callback (a redelivery is dropped by
+the webhook's idempotency key). `call.updated` is not changed: a client that
+does not know `call.answered` keeps working, and one that does can open the
+rep's ear on `leg: 'customer'` without polling `GET /v1/calls/:id`.

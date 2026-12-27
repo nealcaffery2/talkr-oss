@@ -12,6 +12,7 @@
  */
 
 import { z } from 'zod';
+import { AI_CALL_OUTCOMES } from '@talkr/core';
 
 export type Speaker = 'rep' | 'contact' | 'unknown';
 
@@ -216,10 +217,25 @@ export const callNotesSchema = z.object({
   objections: z.array(z.string()),
   next_step: z.string().nullable(),
   sentiment: z.enum(['positive', 'neutral', 'negative', 'mixed']),
+  /** How the call went, which becomes its disposition (services/auto-disposition.ts). */
+  outcome: z.enum(AI_CALL_OUTCOMES),
 });
 export type CallNotes = z.infer<typeof callNotesSchema>;
 
 const nullableString = { anyOf: [{ type: 'string' }, { type: 'null' }] } as const;
+
+/** The call's disposition, picked by the model instead of the rep. Shared with the live summary (routes/live-intel.ts). */
+export const OUTCOME_DESCRIPTION = [
+  'How the call ended, which is filed as its disposition. Pick exactly one:',
+  'no_conversation: nobody talked (silence, an instant hang-up, a gatekeeper with no message);',
+  'voicemail: a voicemail greeting or a machine answered, whether or not a message was left;',
+  'wrong_number: the person does not own or know the property, or it is the wrong person;',
+  'do_not_call: they asked not to be called or texted again;',
+  'not_interested: they talked and are not selling or not to us;',
+  'follow_up: they talked and a later call or text is the next step, with no walkthrough booked;',
+  'appointment: a walkthrough, inspection or meeting at the property was booked for a time;',
+  'offer: they are ready for a number, or an offer was made or discussed.',
+].join(' ');
 
 /** Handed to structured outputs (`output_config.format`); must mirror callNotesSchema. */
 const CALL_NOTES_JSON_SCHEMA = {
@@ -234,10 +250,11 @@ const CALL_NOTES_JSON_SCHEMA = {
     objections: { type: 'array', items: { type: 'string' }, description: "The owner's stated hesitations or pushback." },
     next_step: { ...nullableString, description: 'The concrete agreed follow-up: who does what, by when. Null if nothing was agreed.' },
     sentiment: { type: 'string', enum: ['positive', 'neutral', 'negative', 'mixed'], description: "The owner's attitude toward selling to the rep's company by the end of the call." },
+    outcome: { type: 'string', enum: [...AI_CALL_OUTCOMES], description: OUTCOME_DESCRIPTION },
   },
   required: [
     'summary', 'key_points', 'seller_motivation', 'timeline', 'asking_price',
-    'property_condition', 'objections', 'next_step', 'sentiment',
+    'property_condition', 'objections', 'next_step', 'sentiment', 'outcome',
   ],
   additionalProperties: false,
 } as const;

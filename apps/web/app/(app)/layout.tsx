@@ -1,6 +1,5 @@
 import { SoftphoneProvider } from '@/lib/softphone';
 import { CallBar } from '@/components/CallBar';
-import { WrapUp } from '@/components/WrapUp';
 import { IncomingCall } from '@/components/IncomingCall';
 import { RailNav } from '@/components/RailNav';
 
@@ -18,7 +17,6 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
         <div className="order-1 flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
       </div>
       <CallBar />
-      <WrapUp />
       <IncomingCall />
     </SoftphoneProvider>
   );

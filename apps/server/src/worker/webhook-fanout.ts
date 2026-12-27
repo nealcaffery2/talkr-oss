@@ -35,6 +35,9 @@ export const PUBLIC_WEBHOOK_EVENT_TYPES = [
   // are inserted by services/messages.ts in the transaction that records
   // read_at; this sweep does not scan for it.
   'message.read',
+  // A text that failed, with error_code and `not_textable` when the carrier
+  // refused the number for good. Inserted by services/messages.ts the same way.
+  'message.failed',
 ] as const;
 
 export type PublicWebhookEventType = (typeof PUBLIC_WEBHOOK_EVENT_TYPES)[number];

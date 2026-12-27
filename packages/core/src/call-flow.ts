@@ -228,6 +228,14 @@ export interface FlowFacts {
    */
   lastTouches?: readonly LastTouch[];
   isAvailable(userId: string): boolean;
+  /**
+   * Owner of the line being called (`phone_numbers.assigned_user_id`). A ring
+   * step that already names them rings them for the whole step even when
+   * `isAvailable` is false — a stale Clozr heartbeat looks offline, and the
+   * call still has to show on their softphone. Null on a shared line.
+   * Teammates, last-contact and lead-owner targets are not exempt.
+   */
+  lineOwnerUserId: string | null;
   /** Epoch ms of the last ring; -1 for never. Round-robin rings the oldest first. */
   lastRungAt(userId: string): number;
   personalPhone(userId: string): string | null;
@@ -359,9 +367,31 @@ export function enterFlowNode(flow: CallFlow, id: string | null, facts: FlowFact
   return { kind: 'voicemail', node: null, greeting: null, userId: null };
 }
 
+/**
+ * Who this step will actually dial.
+ *
+ * An "always ring" flag on the step would apply to every target. A step that
+ * rings a team or everyone, with that flag set, would dial offline agents and
+ * one mis-save would do it in production. The line owner is the one person
+ * this number is for, and only when the step already names them: a stale
+ * heartbeat must not skip their softphone. Everyone else keeps the presence
+ * rule (fresh heartbeat, not away, not on a call).
+ */
+function ringable(userIds: string[], facts: FlowFacts): string[] {
+  const owner = facts.lineOwnerUserId;
+  return userIds.filter((u) => facts.isAvailable(u) || u === owner);
+}
+
+/** The owner was included only because the presence rule would have skipped them. */
+function offlineOwnerNote(userIds: string[], facts: FlowFacts): string {
+  const owner = facts.lineOwnerUserId;
+  if (!owner || !userIds.includes(owner) || facts.isAvailable(owner)) return '';
+  return ' (line owner, even though they look offline)';
+}
+
 function ringStep(node: Extract<FlowNode, { type: 'ring' }>, id: string, facts: FlowFacts, path: FlowPathEntry[]): FlowInstruction | null {
   const resolved = resolveTargets(node.targets, facts);
-  const available = resolved.userIds.filter((u) => facts.isAvailable(u));
+  const available = ringable(resolved.userIds, facts);
   /** The touch behind a rung user, when a last_contact target put them there. */
   const via = (userIds: string[]): { lastContact?: LastContactDto; note: string } => {
     const touch = userIds.map((u) => resolved.touches.get(u)).find(Boolean);
@@ -372,9 +402,14 @@ function ringStep(node: Extract<FlowNode, { type: 'ring' }>, id: string, facts: 
       path.push({ node: id, type: 'ring', detail: 'Nobody available to ring' });
       return null;
     }
-    const userIds = available.slice(0, FLOW_RING_ALL_CAP);
+    // The simultaneous-ring cap drops the tail. The line owner keeps a slot.
+    let userIds = available.slice(0, FLOW_RING_ALL_CAP);
+    const owner = facts.lineOwnerUserId;
+    if (owner && available.includes(owner) && !userIds.includes(owner)) {
+      userIds = [owner, ...userIds.slice(0, FLOW_RING_ALL_CAP - 1)];
+    }
     const v = via(userIds);
-    path.push({ node: id, type: 'ring', detail: `Rings ${userIds.length} at once${v.note}` });
+    path.push({ node: id, type: 'ring', detail: `Rings ${userIds.length} at once${offlineOwnerNote(userIds, facts)}${v.note}` });
     return { kind: 'ring', node: id, userIds, timeoutSeconds: node.timeout_seconds, ...(v.lastContact ? { lastContact: v.lastContact } : {}) };
   }
   const tried = new Set(facts.tried[id] ?? []);
@@ -388,7 +423,11 @@ function ringStep(node: Extract<FlowNode, { type: 'ring' }>, id: string, facts: 
     return null;
   }
   const v = via([nextUser]);
-  path.push({ node: id, type: 'ring', detail: `Rings one person (${node.strategy === 'round_robin' ? 'round-robin' : 'in order'})${v.note}` });
+  path.push({
+    node: id,
+    type: 'ring',
+    detail: `Rings one person (${node.strategy === 'round_robin' ? 'round-robin' : 'in order'})${offlineOwnerNote([nextUser], facts)}${v.note}`,
+  });
   return { kind: 'ring', node: id, userIds: [nextUser], timeoutSeconds: node.timeout_seconds, ...(v.lastContact ? { lastContact: v.lastContact } : {}) };
 }
 

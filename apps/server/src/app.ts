@@ -12,7 +12,7 @@ import { registerWebhookRoutes } from './routes/webhooks.js';
 import { registerInboundTwimlRoutes } from './routes/twiml-inbound.js';
 import { registerV1Routes } from './routes/v1.js';
 import { registerAuthRoutes } from './routes/auth.js';
-import { registerSseRoutes } from './routes/sse.js';
+import { busStatus, registerSseRoutes } from './routes/sse.js';
 import { registerSmsWebhookRoutes } from './routes/webhooks-sms.js';
 import { registerSendblueWebhookRoutes } from './routes/webhooks-sendblue.js';
 import { registerMediaRoutes } from './routes/media.js';
@@ -96,9 +96,10 @@ export function buildApp(deps: AppDeps): FastifyInstance {
     origin: (origin, cb) => {
       partners.originAllowed(origin).then((ok) => cb(null, ok), (err: Error) => cb(err, false));
     },
-    // PATCH/DELETE are used only by the Phase 10 admin surface (webhook
-    // subscription management); additive for the web admin UI.
-    methods: ['GET', 'POST', 'PATCH', 'DELETE'],
+    // PUT saves a number's call flow (PUT /v1/numbers/:id/routing). Without
+    // it the browser's preflight fails and CLOZR's flow editor reads it as
+    // "Can't reach Talkr". PATCH/DELETE are the admin surface's.
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
     // Lets the browser read the CSV export's filename (history export).
     exposedHeaders: ['content-disposition'],
     allowedHeaders: ['authorization', 'content-type'],
@@ -149,12 +150,22 @@ export function buildApp(deps: AppDeps): FastifyInstance {
   app.get('/health/deep', async (_req, reply) => {
     try {
       await deps.dbh.db.execute(sql`SELECT 1`);
+      // One round trip to the database on a warm connection, best of three:
+      // how far this instance sits from Postgres. Every request pays it per query.
+      let dbMs = Infinity;
+      for (let i = 0; i < 3; i++) {
+        const t = Date.now();
+        await deps.dbh.db.execute(sql`SELECT 1`);
+        dbMs = Math.min(dbMs, Date.now() - t);
+      }
       const depth = await deps.dbh.db.execute(sql`
         SELECT status, count(*)::int AS n FROM jobs GROUP BY status`);
       const webhooks = await deps.dbh.db.execute(sql`
         SELECT status, count(*)::int AS n FROM webhook_events GROUP BY status`);
       return {
         ok: true,
+        db_ms: dbMs,
+        bus: busStatus,
         jobs: Object.fromEntries(depth.rows.map((r) => [r.status, r.n])),
         webhook_events: Object.fromEntries(webhooks.rows.map((r) => [r.status, r.n])),
         provider: deps.provider.name,

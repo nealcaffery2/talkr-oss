@@ -20,11 +20,14 @@ import {
   type ResolvedCampaignSettings,
   type SelectionIdleReason,
 } from '@talkr/core';
-import { publishBusEvent, schema, type DbHandle, type DbLike } from '@talkr/db';
+import { enqueueJob, publishBusEvent, schema, type DbHandle, type DbLike } from '@talkr/db';
+import type { TelnyxVoiceProvider } from '@talkr/provider-telnyx';
 import type { AuthContext } from '../auth.js';
 import type { AppDeps } from '../app.js';
 import { CallServiceError, createOutboundCall } from './calls.js';
 import { writeAudit } from './audit.js';
+import { clientAddressFor } from './client-address.js';
+import { kickJob } from './job-kick.js';
 import {
   campaignAbandonmentStats,
   isUniqueViolation,
@@ -55,14 +58,125 @@ export type CampaignLeadRow = typeof schema.campaignLeads.$inferSelect;
 const CANDIDATE_BATCH = 25;
 const MAX_PICKS_PER_LINE = 5;
 /**
- * Telnyx holds the answer URL until AMD decides, up to 30s by default. A
- * person who answers and says little is "not sure" for the whole 30s: dead
- * air for them, and every sibling line that answers meanwhile is abandoned
- * (2026-10-28, three sessions, zero bridges). Cap the wait; `not_sure` is
- * bridged like a human. ponytail: a greeting longer than this reaches the rep
- * as a live call; make it a campaign setting if that happens often.
+ * The rep's browser leg, rung and parked when a batch is dialed (the client
+ * asks for it with `agent_leg`), so the first seller to answer joins a room
+ * the rep is already in instead of waiting for a browser to be rung and to
+ * pick up (about 3s of ringback after their hello, 2026-11-24). Kept on the
+ * session row: `ringing` until the browser answers, `up` while parked,
+ * `bridged` once moved into a winner's room, `gone` when it ended.
+ * `pendingCallId`: a winner already waiting in its room for this leg.
+ * `hold`: the browser can keep this leg through a machine (it goes back to
+ * waiting for the rest of the batch), so a first answer's win may be held.
  */
-const PARALLEL_AMD_TIMEOUT_MS = 6_000;
+export interface AgentLeg {
+  batchId: string;
+  sid: string | null;
+  state: 'ringing' | 'up' | 'bridged' | 'gone';
+  pendingCallId?: string | null;
+  hold?: boolean;
+}
+
+/**
+ * How long a first answer's win is held with no word from the detector
+ * before it is taken for a person and the other lines are cancelled. The
+ * premium detector names a machine 3 to 5 seconds into its greeting.
+ */
+export const HELD_WIN_MAX_MS = 6_000;
+
+/**
+ * A held win stands (docs/dialers.md §4): a person is on it, so the lines
+ * still ringing are cancelled now. False when it was not held any more.
+ */
+export async function confirmHeldWin(dbh: DbHandle, call: { id: string; raw: unknown; correlationId: string }): Promise<boolean> {
+  const batchId = (call.raw as Record<string, unknown>).dialBatchId as string | undefined;
+  const stood = await dbh.db.execute(sql`
+    UPDATE calls SET raw = raw - 'winHeld'
+    WHERE id = ${call.id} AND raw->>'winHeld' = 'true' AND raw->>'parallelWinner' = 'true'
+    RETURNING id`);
+  if (stood.rows.length === 0 || !batchId) return false;
+  await enqueueJob(dbh.db, {
+    jobType: 'cancel-sibling-dials',
+    payload: { dialBatchId: batchId, winnerCallId: call.id },
+    dedupeKey: `cancel-siblings:${batchId}`,
+    correlationId: call.correlationId,
+  });
+  await kickJob(`cancel-siblings:${batchId}`, 1_500);
+  return true;
+}
+
+/**
+ * A held win turned out to be a machine: the batch is given back, so the next
+ * line to answer is the rep's. Under the lock the answer path claims with.
+ *
+ * Returns what becomes of the rep's leg: `park` is its sid when it is up and
+ * goes back to waiting; `park: null` with a result means it is still coming
+ * up and simply keeps ringing. Null when there is nothing to give back (the
+ * win was not held, or no other line is still ringing): the win stays on the
+ * books and the leg ends, as it did before wins were held.
+ */
+export async function releaseHeldWin(dbh: DbHandle, call: { id: string; raw: unknown }): Promise<{ park: string | null } | null> {
+  const raw = call.raw as Record<string, unknown>;
+  const sessionId = raw.dialSessionId as string | undefined;
+  const batchId = raw.dialBatchId as string | undefined;
+  if (raw.winHeld !== true || !sessionId || !batchId) return null;
+  return dbh.db.transaction(async (tx) => {
+    const locked = await tx.execute(sql`SELECT meta FROM dial_sessions WHERE id = ${sessionId} FOR UPDATE`);
+    const ringing = await tx.execute(sql`
+      SELECT 1 FROM calls
+      WHERE raw->>'dialBatchId' = ${batchId} AND id <> ${call.id} AND status IN ('queued', 'initiated', 'ringing')
+      LIMIT 1`);
+    const leg = agentLegOf((locked.rows[0] as { meta?: unknown } | undefined)?.meta);
+    const keep = ringing.rows.length > 0 && !!leg && leg.batchId === batchId && leg.state !== 'gone';
+    const freed = await tx.execute(sql`
+      UPDATE calls SET raw = (raw - 'winHeld') || ${keep ? '{"parallelWinner": false}' : '{}'}::jsonb
+      WHERE id = ${call.id} AND raw->>'winHeld' = 'true'
+      RETURNING id`);
+    if (freed.rows.length === 0 || !keep) return null;
+    const up = leg!.state !== 'ringing' && !!leg!.sid;
+    const next: AgentLeg = { ...leg!, state: up ? 'up' : 'ringing', pendingCallId: null };
+    await tx.execute(sql`
+      UPDATE dial_sessions SET meta = meta || jsonb_build_object('agentLeg', ${JSON.stringify(next)}::jsonb)
+      WHERE id = ${sessionId}`);
+    return { park: up ? leg!.sid : null };
+  });
+}
+
+export function agentLegOf(meta: unknown): AgentLeg | null {
+  const leg = (meta as { agentLeg?: Partial<AgentLeg> } | null)?.agentLeg;
+  return leg && typeof leg.batchId === 'string' && typeof leg.state === 'string' ? (leg as AgentLeg) : null;
+}
+
+/**
+ * Who dials with a parked leg: `organizations.settings.dialerHotLine` is
+ * `true` for everyone or a list of user ids. A setting, not a deploy, because
+ * it changes how every answered call reaches a rep's ear.
+ */
+export async function hotLineEnabled(db: DbLike, orgId: string, userId: string): Promise<boolean> {
+  const org = (
+    await db
+      .select({ settings: schema.organizations.settings })
+      .from(schema.organizations)
+      .where(eq(schema.organizations.id, orgId))
+      .limit(1)
+  )[0];
+  const on = (org?.settings as { dialerHotLine?: unknown } | null)?.dialerHotLine;
+  return on === true || (Array.isArray(on) && on.includes(userId));
+}
+
+async function orgWantsPremiumAmd(db: DbLike, orgId: string): Promise<boolean> {
+  const org = (
+    await db
+      .select({ settings: schema.organizations.settings })
+      .from(schema.organizations)
+      .where(eq(schema.organizations.id, orgId))
+      .limit(1)
+  )[0];
+  return (org?.settings as { dialerAmdDetection?: unknown } | null)?.dialerAmdDetection === 'premium';
+}
+
+/** Longer than a batch can ring (30s) plus the bridge; the leg hangs itself up after it. */
+export const AGENT_PARK_SECONDS = 90;
+
 /** Ring timeout (30s, provider default) plus slack for a late status callback. */
 const UNANSWERED_LEG_GRACE_MS = 45_000;
 
@@ -617,6 +731,13 @@ export async function sessionNext(
       AND status IN ('queued','initiated','ringing','in_progress')
       AND (answered_at IS NOT NULL
         OR created_at > now() - (${UNANSWERED_LEG_GRACE_MS} || ' milliseconds')::interval)
+      -- A line Talkr has taken to the recording (a machine, or a second
+      -- answer) is not the rep's any more. It stays in progress for as long
+      -- as the greeting and the recording run, 20 to 40 seconds, and held
+      -- against the rep that was 20 to 40 seconds of a refused Next.
+      AND COALESCE(raw->>'abandoned', '') <> 'true'
+      AND COALESCE(raw->>'amdResult', '') NOT LIKE 'machine%'
+      AND COALESCE(raw->>'amdResult', '') <> 'fax'
     LIMIT 1`);
   if (inFlight.rows.length > 0) {
     throw new DialSessionError('call_in_flight', 'a session call is still in flight');
@@ -679,6 +800,7 @@ export async function sessionNext(
         const call = await createOutboundCall(dbh, ctx, {
           toNumber: pick.phoneE164!,
           leadId: pick.leadId,
+          carrier: deps.provider.name,
           campaignContext: {
             campaignId: campaign.id,
             dialSessionId: session.id,
@@ -725,8 +847,14 @@ export async function sessionNext(
 
   // Parallel: REST-dial each line server-side (docs/dialers.md §4).
   if (parallel) {
+    // `organizations.settings.dialerAmdDetection: 'premium'` puts every
+    // session on the detector that hears the beep, whatever its campaign says.
+    const dialSettings =
+      settings.amdEnabled && settings.amdDetection !== 'premium' && (await orgWantsPremiumAmd(dbh.db, ctx.orgId))
+        ? { ...settings, amdDetection: 'premium' as const }
+        : settings;
     for (const line of dialed) {
-      await placeRestDial(deps, settings, line);
+      await placeRestDial(deps, dialSettings, line);
     }
   }
 
@@ -739,6 +867,125 @@ export async function sessionNext(
     systemInitiated: opts.systemInitiated ?? false,
   });
   return { idle: false, lines: dialed, batchId };
+}
+
+/**
+ * Ring the rep's browser for a batch that is still ringing, and park it.
+ *
+ * Its own request, sent by the browser once it is listening for the invite:
+ * rung from `next`, the invite could reach a softphone that had not armed
+ * itself yet, which takes a ring from one of our own numbers for a stray and
+ * drops it. False when the org has the parked leg off for this rep, or the
+ * batch has nothing left to wait for: the seller's answer rings the browser
+ * then, as it always did.
+ */
+export async function ringAgentLeg(
+  deps: Pick<AppDeps, 'dbh' | 'config' | 'provider' | 'logger'>,
+  ctx: AuthContext,
+  sessionId: string,
+  batchId: string,
+  /** The browser keeps this leg through a machine (AgentLeg.hold). */
+  hold = false,
+): Promise<boolean> {
+  const { dbh, config, logger } = deps;
+  const provider = deps.provider as TelnyxVoiceProvider;
+  const session = await loadSession(dbh, ctx.orgId, sessionId);
+  if (!session || session.userId !== ctx.userId) {
+    throw new DialSessionError('not_found', 'dial session not found');
+  }
+  if (session.state !== 'active' || !(await hotLineEnabled(dbh.db, ctx.orgId, ctx.userId))) return false;
+
+  // Claimed under the lock the answer path takes: a seller who answers from
+  // here on finds the leg `ringing` and waits in the room for it.
+  const claimed = await dbh.db.transaction(async (tx) => {
+    const locked = await tx.execute(sql`SELECT meta FROM dial_sessions WHERE id = ${session.id} FOR UPDATE`);
+    const batch = await tx.execute(sql`
+      SELECT from_number, status, raw->>'parallelWinner' AS winner FROM calls
+      WHERE raw->>'dialSessionId' = ${session.id} AND raw->>'dialBatchId' = ${batchId}
+      ORDER BY created_at ASC`);
+    const rows = batch.rows as Array<{ from_number: string; status: string; winner: string | null }>;
+    const waiting = rows.some((r) => ['queued', 'initiated', 'ringing'].includes(r.status));
+    if (!waiting || rows.some((r) => r.winner === 'true')) return null;
+    const old = agentLegOf((locked.rows[0] as { meta?: unknown } | undefined)?.meta);
+    // Asked twice for one batch: the leg already rung is the answer, not a second one.
+    if (old && old.batchId === batchId && old.state !== 'gone') return 'rung' as const;
+    const leg: AgentLeg = { batchId, sid: null, state: 'ringing', ...(hold ? { hold: true } : {}) };
+    await tx.execute(sql`
+      UPDATE dial_sessions SET meta = meta || jsonb_build_object('agentLeg', ${JSON.stringify(leg)}::jsonb)
+      WHERE id = ${session.id}`);
+    return { from: rows[0]!.from_number, old };
+  });
+  if (!claimed) return false;
+  if (claimed === 'rung') return true;
+  // A leg still parked from the last batch is that batch's, not this one's.
+  if (claimed.old?.sid && claimed.old.state !== 'gone' && claimed.old.batchId !== batchId) {
+    await provider.hangupCall(claimed.old.sid).catch(() => undefined);
+  }
+
+  const q = `session=${session.id}&batch=${batchId}`;
+  try {
+    const { providerCallId } = await provider.createCall({
+      // The batch's first caller ID: the browser takes an invite from it as the leg it is waiting for.
+      from: claimed.from,
+      to: await clientAddressFor(dbh, provider, session.userId),
+      answerUrl: `${config.PUBLIC_BASE_URL}/twiml/agent-park?${q}`,
+      answerTexml: provider.buildParkResponse(AGENT_PARK_SECONDS).body,
+      statusCallbackUrl: `${config.PUBLIC_BASE_URL}/webhooks/telnyx/agent-leg?${q}`,
+      timeoutSeconds: 25,
+    });
+    if (providerCallId) {
+      await dbh.db.execute(sql`
+        UPDATE dial_sessions
+        SET meta = jsonb_set(meta, '{agentLeg,sid}', to_jsonb(${providerCallId}::text))
+        WHERE id = ${session.id}
+          AND meta->'agentLeg'->>'batchId' = ${batchId}
+          AND meta->'agentLeg'->>'sid' IS NULL`);
+    }
+    return true;
+  } catch (err) {
+    // The carrier refused the ring. A seller who answered meanwhile is in the
+    // room waiting for it: back to the path that rings the browser at the answer.
+    logger.warn({ sessionId: session.id, err: (err as Error).message }, 'agent leg not rung');
+    const stranded = await settleAgentLeg(dbh, session.id, batchId, null, 'gone');
+    const call = stranded
+      ? (await dbh.db.select().from(schema.calls).where(eq(schema.calls.id, stranded)).limit(1))[0]
+      : undefined;
+    if (call?.providerCallId && !call.endedAt) {
+      await dbh.db.execute(sql`UPDATE calls SET raw = raw - 'promotedRoom' WHERE id = ${call.id}`);
+      await provider
+        .redirectCall(call.providerCallId, `${config.PUBLIC_BASE_URL}/twiml/campaign-answer?call=${call.id}`)
+        .catch(() => undefined);
+    }
+    return false;
+  }
+}
+
+/**
+ * The parked leg came up or ended. Written under the session lock the answer
+ * path claims with, and returns the call of a winner that was waiting in its
+ * room for this leg, if there was one.
+ */
+export async function settleAgentLeg(
+  dbh: DbHandle,
+  sessionId: string,
+  batchId: string | undefined,
+  sid: string | null,
+  to: 'up' | 'gone',
+): Promise<string | null> {
+  return dbh.db.transaction(async (tx) => {
+    const locked = await tx.execute(sql`SELECT meta FROM dial_sessions WHERE id = ${sessionId} FOR UPDATE`);
+    const leg = agentLegOf((locked.rows[0] as { meta?: unknown } | undefined)?.meta);
+    if (!leg || leg.batchId !== batchId || leg.state === 'gone') return null;
+    const waiting = leg.pendingCallId ?? null;
+    const next: AgentLeg =
+      to === 'up'
+        ? { ...leg, sid: sid ?? leg.sid, state: waiting || leg.state === 'bridged' ? 'bridged' : 'up', pendingCallId: null }
+        : { ...leg, sid: sid ?? leg.sid, state: 'gone', pendingCallId: null };
+    await tx.execute(sql`
+      UPDATE dial_sessions SET meta = meta || jsonb_build_object('agentLeg', ${JSON.stringify(next)}::jsonb)
+      WHERE id = ${sessionId}`);
+    return waiting;
+  });
 }
 
 /** REST-dial one parallel line; stamp the SID and the pstn leg. */
@@ -756,19 +1003,32 @@ async function placeRestDial(
       to: call.toNumber,
       answerUrl: `${config.PUBLIC_BASE_URL}/twiml/campaign-answer?${q}`,
       statusCallbackUrl: `${config.PUBLIC_BASE_URL}/webhooks/telnyx/voice-status?${q}&leg=pstn`,
+      // Detection runs behind the call (docs/dialers.md §8). Held in front of
+      // it, a person who answered heard nothing until the carrier decided:
+      // 5.4s for a clear "human" and 35s for an "unknown" on 2026-11-24, and
+      // both sellers were gone before the rep was on the line.
       ...(settings.amdEnabled
         ? {
+            // Premium names a machine a few seconds into its greeting
+            // (`Enable`), so the rep is off the line before the voicemail's
+            // tone; Talkr then waits out the greeting itself. The regular
+            // detector only ever reports at the end, if at all.
             machineDetection:
-              settings.amdAction === 'voicemail_drop'
+              settings.amdAction === 'voicemail_drop' && settings.amdDetection !== 'premium'
                 ? ('detect_message_end' as const)
                 : ('enable' as const),
-            machineDetectionTimeoutMs: PARALLEL_AMD_TIMEOUT_MS,
+            machineDetectionMode: settings.amdDetection,
+            asyncAmdStatusCallbackUrl:
+              `${config.PUBLIC_BASE_URL}/twiml/campaign-amd?${q}` + (settings.amdDetection === 'premium' ? '&p=1' : ''),
           }
         : {}),
     });
+    // `amdEarly`: this line's detector names a machine a few seconds into its
+    // greeting, which is what lets a first answer's win be held for it.
+    const early = settings.amdEnabled && !(settings.amdAction === 'voicemail_drop' && settings.amdDetection !== 'premium');
     await dbh.db
       .update(schema.calls)
-      .set({ providerCallId })
+      .set({ providerCallId, ...(early ? { raw: sql`raw || '{"amdEarly": true}'::jsonb` } : {}) })
       .where(and(eq(schema.calls.id, call.id), sql`provider_call_id IS NULL`));
     await dbh.db
       .insert(schema.callLegs)
@@ -851,5 +1111,31 @@ export async function sessionDetail(dbh: DbHandle, ctx: AuthContext, sessionId: 
   calls.sort((a, b) => callIds.indexOf(a.id) - callIds.indexOf(b.id));
   const latest = calls[0];
   const card = latest?.leadId ? await buildLeadCard(dbh.db, ctx.orgId, latest.leadId) : null;
-  return { session, campaign, latestCall: latest ?? null, card };
+  // The last batch, line by line: who won it and what answered. The event
+  // stream says the same things as they happen, but on the serverless
+  // deployment it reconnects about every 30s and whatever fires meanwhile is
+  // gone, so a browser has to be able to ask (2026-11-24: a machine verdict
+  // lost that way opened a wrap-up for a call nobody was on).
+  const rawOf = (c: (typeof calls)[number]) => c.raw as Record<string, unknown>;
+  const batchId = latest ? rawOf(latest).dialBatchId : undefined;
+  const batch = typeof batchId === 'string' ? calls.filter((c) => rawOf(c).dialBatchId === batchId) : latest ? [latest] : [];
+  // A held win the detector never spoke about is a person's by now. Settled
+  // here because the browser asks every couple of seconds while a batch is
+  // out, and nothing else on the serverless deployment runs on a timer.
+  for (const c of batch) {
+    const r = rawOf(c);
+    if (r.winHeld === true && typeof r.winAt === 'number' && Date.now() - r.winAt > HELD_WIN_MAX_MS) {
+      if (await confirmHeldWin(dbh, c)) delete r.winHeld;
+    }
+  }
+  const leg = agentLegOf(session.meta);
+  const agentLeg = leg && leg.batchId === batchId ? leg.state : null;
+  const lines = batch.map((c) => ({
+    id: c.id,
+    status: c.status,
+    answered_by: typeof rawOf(c).amdResult === 'string' ? (rawOf(c).amdResult as string) : null,
+    abandoned: rawOf(c).abandoned === true,
+    winner: rawOf(c).parallelWinner === true,
+  }));
+  return { session, campaign, latestCall: latest ?? null, card, lines, agentLeg };
 }

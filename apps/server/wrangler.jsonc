@@ -1,0 +1,43 @@
+// Talkr API on Cloudflare Workers (src/cloudflare.ts). vercel.json stays as the fallback.
+// Deploy from apps/server: npx wrangler deploy
+// CRON_SECRET must be one of the secrets, or the scheduled worker tick is refused.
+// Secrets (same names as the Vercel env vars): npx wrangler secret bulk <file>
+{
+  "name": "talkr-platform-api",
+  "main": "src/cloudflare.ts",
+  "compatibility_date": "2026-11-01",
+  // nodejs_compat: pg, node:http server (Fastify), crypto; also fills process.env from vars and secrets.
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  // esbuild would pick pino's browser build (package.json "browser"), which lacks what Fastify needs.
+  "alias": {
+    "pino": "../../node_modules/pino/pino.js",
+    // Fastify's router with its four `new Function` calls replaced (scripts/cf-vendor-router.mjs); Workers forbid code generation.
+    "find-my-way": "./.cf-vendor/find-my-way/index.js"
+  },
+  "build": { "command": "node scripts/cf-vendor-router.mjs" },
+  // Your own domain (its zone must be on this Cloudflare account). Until then the API answers on workers.dev.
+  // "routes": [{ "pattern": "api.talkr.example.com", "custom_domain": true }],
+  "vars": {
+    // No migration files beside the bundle; see src/cloudflare.ts.
+    "TALKR_SKIP_MIGRATE": "1",
+    "NODE_ENV": "production",
+    // One object serves every request, so it needs more than a serverless instance's 3.
+    // Jobs (texts, webhook processing, sweeps) get their own so they cannot starve a dial.
+    "DB_POOL_MAX": "8",
+    "DB_JOB_POOL_MAX": "4",
+    // Remember who a token is for 30 s: saves one to two database round trips on every request.
+    "AUTH_CACHE_MS": "30000",
+    // No disk on Workers: the local recording mirror is off (playback serves the carrier's file).
+    "RECORDINGS_DIR": "none",
+    // Ring the seller when the rep's browser line starts ringing, not after it has joined the room.
+    // "1" is everyone, a comma-separated list of user ids is those reps only, "0" is the old order.
+    "EARLY_CUSTOMER_DIAL": "1"
+  },
+  // The app lives in one long-lived object so the database pool and the event stream survive between requests.
+  "durable_objects": { "bindings": [{ "name": "API", "class_name": "TalkrApi" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["TalkrApi"] }],
+  // The worker tick Vercel's cron called.
+  "triggers": { "crons": ["* * * * *"] },
+  "observability": { "enabled": true }
+}

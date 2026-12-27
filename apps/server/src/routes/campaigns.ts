@@ -26,6 +26,7 @@ import {
   sessionNext,
   setSessionState,
   startSession,
+  ringAgentLeg,
 } from '../services/dial-sessions.js';
 import { CallServiceError } from '../services/calls.js';
 
@@ -54,6 +55,7 @@ export const settingsSchema = z
     amdAction: z.enum(['hangup', 'voicemail_drop']).optional(),
     amdVoicemailText: z.string().max(500).optional(),
     amdVoicemailUrl: z.string().url().max(2000).optional(),
+    amdDetection: z.enum(['regular', 'premium']).optional(),
   })
   .strict();
 
@@ -119,6 +121,7 @@ function mapError(err: unknown, reply: FastifyReply): FastifyReply | null {
       no_caller_id: 409,
       not_found: 404,
       invalid_disposition: 400,
+      already_disposed: 409,
       lead_mismatch: 400,
       forbidden: 403,
       call_not_active: 409,
@@ -189,6 +192,9 @@ function serializeCall(call: {
 }) {
   return {
     id: call.id,
+    // A session only ever dials out. Without this the browser read the record
+    // as inbound and filed the wrap-up under our own caller ID (2026-11-24).
+    direction: 'outbound' as const,
     status: call.status,
     from_number: call.fromNumber,
     to_number: call.toNumber,
@@ -377,6 +383,9 @@ export function registerCampaignRoutes(app: FastifyInstance, deps: AppDeps): voi
           campaign: detail.campaign ? serializeCampaign(detail.campaign) : null,
           latest_call: detail.latestCall ? serializeCall(detail.latestCall) : null,
           card: detail.card,
+          lines: detail.lines,
+          // The rep's parked leg for this batch: `up` again after a machine was let go means their line is waiting.
+          agent_leg: detail.agentLeg,
         };
       } catch (err) {
         return mapError(err, reply) ?? Promise.reject(err);
@@ -400,6 +409,28 @@ export function registerCampaignRoutes(app: FastifyInstance, deps: AppDeps): voi
       },
     );
   }
+
+  /**
+   * The browser is listening for its parked leg: ring it for this batch.
+   * `agent_leg: false` means nothing was rung (the org has it off for this
+   * rep, or the batch is already over) and the answer will ring the browser.
+   */
+  app.post(
+    '/v1/dial-sessions/:id/agent-leg',
+    { preHandler: requirePermission('campaigns.run') },
+    async (req, reply) => {
+      const ctx = req.authCtx!;
+      const { id } = req.params as { id: string };
+      const body = req.body as { batch_id?: unknown; hold?: unknown } | null;
+      const batchId = body?.batch_id;
+      if (typeof batchId !== 'string' || !batchId) return reply.code(400).send({ error: 'batch_id_required' });
+      try {
+        return { agent_leg: await ringAgentLeg(deps, ctx, id, batchId, body?.hold === true) };
+      } catch (err) {
+        return mapError(err, reply) ?? Promise.reject(err);
+      }
+    },
+  );
 
   /** The heart: pick, re-check suppression, dial, return the lead card. */
   app.post(

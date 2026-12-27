@@ -329,7 +329,7 @@ export default function DialerPage() {
         ))}
       </div>
       <p style={{ font: '400 10.5px/1.4 Inter', color: 'var(--muted-2)' }}>
-        Notes are saved with the call&apos;s disposition at wrap-up.
+        A scratchpad for the call. Talkr files the disposition and the summary itself when it ends.
       </p>
     </Card>
   );

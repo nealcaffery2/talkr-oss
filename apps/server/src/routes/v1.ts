@@ -5,6 +5,7 @@
 
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { decodeJwt } from 'jose';
 import { z } from 'zod';
 import {
   PRESENCE_FRESHNESS_MS,
@@ -130,6 +131,7 @@ function mapServiceError(err: unknown, reply: FastifyReply): FastifyReply | null
     no_caller_id: 409,
     not_found: 404,
     invalid_disposition: 400,
+    already_disposed: 409,
     lead_mismatch: 400,
     forbidden: 403,
     call_not_active: 409,
@@ -217,6 +219,8 @@ export function registerV1Routes(app: FastifyInstance, deps: AppDeps): void {
     return Boolean(row);
   }
 
+  const authCacheMs = Number(process.env.AUTH_CACHE_MS) || 0;
+  const authCache = new Map<string, { ctx: AuthContext; until: number }>();
   app.addHook('preHandler', async (req) => {
     if (!req.url.startsWith('/v1/')) return;
     let authorization = req.headers.authorization;
@@ -226,15 +230,30 @@ export function registerV1Routes(app: FastifyInstance, deps: AppDeps): void {
       const token = (req.query as { access_token?: string }).access_token;
       if (token) authorization = `Bearer ${token}`;
     }
-    req.authCtx = await authenticate(
-      dbh.db,
-      config.AUTH_JWT_SECRET,
-      authorization,
-      deps.partners
-        ? await deps.partners.list()
-        : { secret: config.PARTNER_JWT_SECRET, jwksUrl: config.PARTNER_JWKS_URL, issuer: config.PARTNER_JWT_ISSUER },
-      config.SUPABASE_URL,
-    );
+    // Who a token is costs one or two database round trips, and every request
+    // pays them. On a host that is one long-lived instance far from Postgres
+    // (Cloudflare) AUTH_CACHE_MS remembers the answer per token for that long;
+    // a disabled or re-roled user is seen within that window. Unset: no cache.
+    const known = authCacheMs > 0 && authorization ? authCache.get(authorization) : undefined;
+    if (known && known.until > Date.now()) {
+      req.authCtx = { ...known.ctx };
+    } else {
+      req.authCtx = await authenticate(
+        dbh.db,
+        config.AUTH_JWT_SECRET,
+        authorization,
+        deps.partners
+          ? await deps.partners.list()
+          : { secret: config.PARTNER_JWT_SECRET, jwksUrl: config.PARTNER_JWKS_URL, issuer: config.PARTNER_JWT_ISSUER },
+        config.SUPABASE_URL,
+      );
+      if (authCacheMs > 0 && authorization && req.authCtx) {
+        if (authCache.size > 2000) authCache.clear();
+        // Never past the token's own expiry: a cache hit skips the verifier.
+        const { exp } = decodeJwt(authorization.replace(/^Bearer\s+/i, ''));
+        authCache.set(authorization, { ctx: req.authCtx, until: Math.min(Date.now() + authCacheMs, exp ? exp * 1000 : Infinity) });
+      }
+    }
     // Product testing without sign-in (config.ts): no valid bearer means the
     // request runs as the configured user. A valid bearer was honoured above.
     if (!req.authCtx && config.AUTH_BYPASS_USER_EMAIL) {
@@ -379,6 +398,46 @@ export function registerV1Routes(app: FastifyInstance, deps: AppDeps): void {
     )[0];
     if (!call) return reply.code(404).send({ error: 'not_found' });
     return { call: serializeCall(call) };
+  });
+
+  /**
+   * The room leg ringing this rep's browser right now: a transfer to them, or
+   * the supervisor leg they asked for. Those legs present one of our own
+   * numbers, which the softphone otherwise treats as its own ring-back and
+   * drops, so it asks here before it does.
+   */
+  app.get('/v1/calls/offered', { preHandler: requirePermission('calls.read.own') }, async (req, reply) => {
+    const ctx = req.authCtx!;
+    const row = (
+      await dbh.db
+        .select({ participant: schema.callParticipants, call: schema.calls })
+        .from(schema.callParticipants)
+        .innerJoin(schema.calls, eq(schema.calls.id, schema.callParticipants.callId))
+        .where(
+          and(
+            eq(schema.callParticipants.orgId, ctx.orgId),
+            eq(schema.callParticipants.userId, ctx.userId),
+            eq(schema.callParticipants.state, 'ringing'),
+            // 'agent': the call's own rep rung back into its room (ensureRoom).
+            sql`${schema.callParticipants.role} IN ('teammate', 'supervisor', 'agent')`,
+            sql`${schema.callParticipants.createdAt} > now() - interval '90 seconds'`,
+            sql`${schema.calls.endedAt} IS NULL`,
+          ),
+        )
+        .orderBy(desc(schema.callParticipants.createdAt))
+        .limit(1)
+    )[0];
+    if (!row) return reply.code(404).send({ error: 'not_found' });
+    const from = row.call.userId
+      ? (await dbh.db.select({ name: schema.users.displayName }).from(schema.users).where(eq(schema.users.id, row.call.userId)).limit(1))[0]?.name ?? null
+      : null;
+    return {
+      call: serializeCall(row.call),
+      role: row.participant.role,
+      monitor_mode: (row.participant.raw as { monitorMode?: string } | null)?.monitorMode ?? null,
+      from_rep: from,
+      customer_number: row.call.direction === 'inbound' ? row.call.fromNumber : row.call.toNumber,
+    };
   });
 
   app.get('/v1/calls/:id', { preHandler: requirePermission('calls.read.own') }, async (req, reply) => {
@@ -1216,6 +1275,12 @@ function serializeCall(
     // unreadable, and every row already knows its contact.
     contact_name: contactName ?? null,
     created_at: call.createdAt,
+    /** The carrier's (or the rep's) machine verdict on a dial-session line, else null. */
+    answered_by: typeof (call.raw as Record<string, unknown> | null)?.amdResult === 'string'
+      ? ((call.raw as Record<string, unknown>).amdResult as string)
+      : null,
+    /** A session line answered while the rep was on another: it heard the recording. */
+    abandoned: (call.raw as Record<string, unknown> | null)?.abandoned === true,
     /** Inbound: why it rang who it rang; `last_contact` carries the touch. Null for outbound. */
     routing: callRoutingOf(call.raw),
   };

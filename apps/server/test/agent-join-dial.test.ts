@@ -13,6 +13,7 @@ import { eq } from 'drizzle-orm';
 import { schema } from '@talkr/db';
 import { authHeader, createTestContext, webhookPost, type TestContext } from './helpers.js';
 import { conferenceStatus } from './fixtures/texml.js';
+import { setJobKicker } from '../src/services/job-kick.js';
 
 describe('customer dial when the agent joins the room', () => {
   let t: TestContext;
@@ -69,9 +70,16 @@ describe('customer dial when the agent joins the room', () => {
     const customerSid = t.conferenceOps.added.at(-1)!.providerParticipantId;
 
     // The rep's leg drops before the seller answers: the room ends without them.
+    // As on the serverless deploy, the roster job runs inline in the request
+    // (it marks everyone left), so the cancel must not depend on running after it.
     const before = t.canceledCalls.length;
-    await webhookPost(t, '/webhooks/telnyx/conference-status',
-      conferenceStatus({ event: 'conference-end', conferenceSid: 'CF_room_2', friendlyName: room, sequence: 2, reasonConferenceEnded: 'participant-with-end-conference-on-exit-left' }));
+    setJobKicker(() => t.runner.drain());
+    try {
+      await webhookPost(t, '/webhooks/telnyx/conference-status',
+        conferenceStatus({ event: 'conference-end', conferenceSid: 'CF_room_2', friendlyName: room, sequence: 2, reasonConferenceEnded: 'participant-with-end-conference-on-exit-left' }));
+    } finally {
+      setJobKicker(null);
+    }
     expect(t.canceledCalls.slice(before)).toEqual([customerSid]);
     const parts = await t.dbh.db.select().from(schema.callParticipants).where(eq(schema.callParticipants.callId, callId));
     expect(parts.find((p) => p.role === 'customer')!.state).toBe('left');

@@ -100,6 +100,15 @@ describe('partner_apps rows', () => {
     expect((await preflight('https://evil.example')).headers['access-control-allow-origin']).toBeUndefined();
   });
 
+  it('CORS lets a partner save a call flow (PUT /v1/numbers/:id/routing)', async () => {
+    const res = await t.app.inject({
+      method: 'OPTIONS',
+      url: '/v1/numbers/00000000-0000-0000-0000-000000000000/routing',
+      headers: { origin: 'https://clozr.example.com', 'access-control-request-method': 'PUT', 'access-control-request-headers': 'authorization,content-type' },
+    });
+    expect(String(res.headers['access-control-allow-methods'])).toContain('PUT');
+  });
+
   it('originMatches: one star is one hostname label', () => {
     expect(originMatches('https://a-b-c.vercel.app', 'https://a-*.vercel.app')).toBe(true);
     expect(originMatches('https://a.vercel.app/evil', 'https://a-*.vercel.app')).toBe(false);

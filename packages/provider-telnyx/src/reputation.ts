@@ -87,7 +87,9 @@ export class TelnyxReputation {
   ) {}
 
   private async get<T>(path: string, init: { method?: string; json?: unknown; allow404?: boolean } = {}): Promise<T | null> {
-    const res = await this.fetchImpl(`${API}${path}`, {
+    // A plain call, not a method call: Workers reject a detached global fetch.
+    const doFetch = this.fetchImpl;
+    const res = await doFetch(`${API}${path}`, {
       method: init.method ?? 'GET',
       headers: {
         authorization: `Bearer ${this.apiKey}`,

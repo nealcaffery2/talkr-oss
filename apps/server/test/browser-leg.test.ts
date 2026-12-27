@@ -152,4 +152,46 @@ describe('browser leg on Telnyx', () => {
     expect(row!.failureDetail).toContain('Busy Here D61');
     expect(row!.endedAt).not.toBeNull();
   });
+  it('a dial turned away by the rate limit is sent once more; one that may have been placed is not', async () => {
+    const real = t.provider.createCall;
+    const failing = (status: number, times: number) => {
+      let attempts = 0;
+      t.provider.createCall = async (params) => {
+        attempts += 1;
+        if (attempts <= times) throw Object.assign(new Error(`Telnyx POST https://api.telnyx.com/v2/texml/calls/app → ${status}`), { status, body: '' });
+        return real.call(t.provider, params);
+      };
+      return () => attempts;
+    };
+    const newCall = async () =>
+      (await t.app.inject({ method: 'POST', url: '/v1/calls', headers: rep, payload: { to_number: '+12165550148' } })).json().call.id as string;
+    try {
+      // 429: Telnyx placed nothing, so the second attempt rings the browser.
+      let id = await newCall();
+      let attempts = failing(429, 1);
+      let res = await t.app.inject({ method: 'POST', url: `/v1/calls/${id}/browser-leg`, headers: rep });
+      expect(res.statusCode).toBe(202);
+      expect(attempts()).toBe(2);
+      expect((await t.dbh.db.select().from(schema.calls).where(eq(schema.calls.id, id)))[0]!.status).toBe('initiated');
+
+      // Only once: a second 429 fails the call the way it always did.
+      id = await newCall();
+      attempts = failing(429, 2);
+      res = await t.app.inject({ method: 'POST', url: `/v1/calls/${id}/browser-leg`, headers: rep });
+      expect(res.statusCode).toBe(502);
+      expect(attempts()).toBe(2);
+
+      // A timeout (408) or a 500 may have placed the call: never dialed twice.
+      for (const status of [408, 500]) {
+        id = await newCall();
+        attempts = failing(status, 1);
+        res = await t.app.inject({ method: 'POST', url: `/v1/calls/${id}/browser-leg`, headers: rep });
+        expect(res.json()).toMatchObject({ error: 'carrier_refused' });
+        expect(attempts()).toBe(1);
+        expect((await t.dbh.db.select().from(schema.calls).where(eq(schema.calls.id, id)))[0]!.status).toBe('failed');
+      }
+    } finally {
+      t.provider.createCall = real;
+    }
+  });
 });

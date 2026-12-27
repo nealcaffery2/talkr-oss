@@ -64,7 +64,8 @@ export class SendblueClient {
 
   constructor(
     readonly config: SendblueConfig,
-    private readonly http: typeof fetch = fetch,
+    // A wrapper, not the global itself: Workers reject fetch called as a method.
+    private readonly http: typeof fetch = (input, init) => fetch(input, init),
   ) {
     this.base = (config.apiBase ?? SENDBLUE_API_BASE).replace(/\/+$/, '');
   }

@@ -26,6 +26,7 @@ function facts(over: Partial<FlowFacts> = {}): FlowFacts {
     teams: { [TEAM]: [A, B] },
     leadOwnerUserId: null,
     isAvailable: () => true,
+    lineOwnerUserId: null,
     lastRungAt: () => -1,
     personalPhone: (id) => (id === A ? '+12105550199' : null),
     tried: {},
@@ -219,5 +220,126 @@ describe('last_contact target', () => {
   it('after the toucher misses, sequential moves on to the owner', () => {
     const f = facts({ lastTouches: [touch(C, 1)], leadOwnerUserId: A, tried: { first: [C] } });
     expect(resumeFlow(callback, 'first', { kind: 'dial', status: 'no-answer' }, f)).toMatchObject({ kind: 'ring', userIds: [A] });
+  });
+});
+
+describe('line owner is rung even when they look offline', () => {
+  const ownerFlow = flow({
+    start: 'ring',
+    nodes: {
+      ring: {
+        type: 'ring',
+        strategy: 'all',
+        targets: [{ kind: 'user', user_id: A }, { kind: 'user', user_id: B }],
+        timeout_seconds: 20,
+        no_answer: 'vm',
+      },
+      vm: { type: 'voicemail' },
+    },
+  });
+  /** A and B both fail the 90s presence rule. A owns the line. */
+  const offline = facts({ isAvailable: () => false, lineOwnerUserId: A });
+
+  it('rings the owner for the full step and still skips everyone else', () => {
+    const path: Parameters<typeof enterFlowNode>[3] = [];
+    const ins = enterFlowNode(ownerFlow, ownerFlow.start, offline, path);
+    expect(ins).toEqual({ kind: 'ring', node: 'ring', userIds: [A], timeoutSeconds: 20 });
+    expect(path.at(-1)?.detail).toBe('Rings 1 at once (line owner, even though they look offline)');
+  });
+
+  it('after the step times out, the call moves on the same way a normal no-answer does', () => {
+    const missed = resumeFlow(ownerFlow, 'ring', { kind: 'dial', status: 'no-answer' }, offline);
+    expect(missed).toMatchObject({ kind: 'voicemail', node: 'vm' });
+    // The caller picking up is still the end of the flow.
+    expect(resumeFlow(ownerFlow, 'ring', { kind: 'dial', status: 'completed' }, offline)).toEqual({ kind: 'done' });
+  });
+
+  it('does not add the owner to a step that does not name them', () => {
+    const bella = flow({
+      start: 'bella',
+      nodes: { bella: { type: 'ring', strategy: 'sequential', targets: [{ kind: 'user', user_id: B }], timeout_seconds: 15, no_answer: null } },
+    });
+    const path: Parameters<typeof enterFlowNode>[3] = [];
+    const ins = enterFlowNode(bella, bella.start, facts({ isAvailable: () => false, lineOwnerUserId: A }), path);
+    expect(ins).toMatchObject({ kind: 'voicemail' });
+    expect(path.map((p) => p.detail)).toContain('Nobody available to ring');
+  });
+
+  it('keeps a fresh teammate, and the owner, on a ring-all', () => {
+    const ins = enterFlowNode(ownerFlow, ownerFlow.start, facts({ isAvailable: (id) => id === B, lineOwnerUserId: A }));
+    expect(ins).toMatchObject({ kind: 'ring', userIds: [A, B], timeoutSeconds: 20 });
+  });
+
+  it('sequential still gives the offline owner their full turn, then the next person', () => {
+    const seq = flow({
+      start: 'seq',
+      nodes: {
+        seq: { type: 'ring', strategy: 'sequential', targets: [{ kind: 'user', user_id: A }, { kind: 'user', user_id: B }], timeout_seconds: 25, no_answer: null },
+      },
+    });
+    const first = enterFlowNode(seq, seq.start, offline);
+    expect(first).toMatchObject({ kind: 'ring', userIds: [A], timeoutSeconds: 25 });
+    const second = resumeFlow(seq, 'seq', { kind: 'dial', status: 'no-answer' }, facts({ ...offline, isAvailable: (id) => id === B, tried: { seq: [A] } }));
+    expect(second).toMatchObject({ kind: 'ring', userIds: [B], timeoutSeconds: 25 });
+  });
+
+  it('a shared line (no owner) still records nobody available', () => {
+    const path: Parameters<typeof enterFlowNode>[3] = [];
+    const ins = enterFlowNode(ownerFlow, ownerFlow.start, facts({ isAvailable: () => false, lineOwnerUserId: null }), path);
+    expect(ins).toMatchObject({ kind: 'voicemail' });
+    expect(path.map((p) => p.detail)).toContain('Nobody available to ring');
+  });
+
+  it('last_contact still skips an offline owner; a direct target of them does not', () => {
+    const mixed = flow({
+      start: 'ring',
+      nodes: {
+        ring: {
+          type: 'ring',
+          strategy: 'all',
+          targets: [{ kind: 'last_contact' }, { kind: 'user', user_id: A }],
+          timeout_seconds: 20,
+          no_answer: null,
+        },
+      },
+    });
+    const now = facts().now;
+    const ins = enterFlowNode(mixed, 'ring', facts({
+      lineOwnerUserId: A,
+      isAvailable: (id) => id === B,
+      lastTouches: [{ userId: A, channel: 'call', at: now, ref: null }, { userId: B, channel: 'sms', at: new Date(now.getTime() - 86_400_000), ref: null }],
+    }));
+    // B is the eligible last contact. A is the line owner and a named target, so A is rung too.
+    expect(ins).toMatchObject({ kind: 'ring', userIds: [B, A] });
+  });
+
+  it('last_contact alone does not exempt an offline owner from the presence rule', () => {
+    const only = flow({
+      start: 'a',
+      nodes: { a: { type: 'ring', strategy: 'all', targets: [{ kind: 'last_contact' }], no_answer: null } },
+    });
+    const now = facts().now;
+    const path: Parameters<typeof enterFlowNode>[3] = [];
+    const ins = enterFlowNode(only, 'a', facts({
+      lineOwnerUserId: A,
+      isAvailable: () => false,
+      lastTouches: [{ userId: A, channel: 'call', at: now, ref: null }],
+    }), path);
+    expect(ins).toMatchObject({ kind: 'voicemail' });
+    expect(path.map((p) => p.detail)).toContain('Nobody available to ring');
+  });
+
+  it('the simultaneous cap still keeps the line owner', () => {
+    const ids = Array.from({ length: 12 }, (_, i) => `${String(i).padStart(8, '0')}-0000-4000-8000-000000000000`);
+    const owner = ids[11]!;
+    const wide = flow({
+      start: 'ring',
+      nodes: { ring: { type: 'ring', strategy: 'all', targets: [{ kind: 'everyone' }], timeout_seconds: 12, no_answer: null } },
+    });
+    const ins = enterFlowNode(wide, 'ring', facts({ everyone: ids, lineOwnerUserId: owner, isAvailable: (id) => id !== owner }));
+    expect(ins).toMatchObject({ kind: 'ring', timeoutSeconds: 12 });
+    const userIds = (ins as { userIds: string[] }).userIds;
+    expect(userIds).toHaveLength(10);
+    expect(userIds).toContain(owner);
   });
 });

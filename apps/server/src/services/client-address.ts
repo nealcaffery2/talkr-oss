@@ -96,6 +96,14 @@ export async function clientAddressFor(
  * whole inbound call: one rep who never enabled their softphone must not stop
  * the others from ringing.
  *
+ * One stored credential is one SIP address. Clozr, the Talkr web app
+ * (`apps/web`) and the Chrome extension all register that same address, and
+ * so would a phone or desktop app that signs in with the same voice token.
+ * There is no second credential to dial: Telnyx forks the one `<Sip>` to
+ * every client currently registered on it. Nothing registered and the carrier
+ * fails the leg (or the Dial timeout fires); either way the call moves on
+ * inside the step's own time.
+ *
  * These are identity *pairs*, not finished addresses: the adapter renders its
  * own dial noun from the pair (a SIP URI inside <Sip> on Telnyx).
  */

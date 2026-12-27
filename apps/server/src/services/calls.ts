@@ -18,6 +18,7 @@ export class CallServiceError extends Error {
       | 'no_caller_id'
       | 'not_found'
       | 'invalid_disposition'
+      | 'already_disposed'
       | 'lead_mismatch'
       | 'forbidden'
       | 'call_not_active'
@@ -43,6 +44,8 @@ export interface CreateCallInput {
    * hand does not, so they hear the greeting and can leave a message.
    */
   amd?: boolean;
+  /** The carrier placing the call, when the caller knows it: only its lines are caller IDs. */
+  carrier?: string;
   /**
    * Dialer session context (Phase 5, docs/dialers.md §1): stamped into
    * calls.raw (the queueId precedent). Optional and additive — plain
@@ -138,6 +141,7 @@ export async function createOutboundCall(
     user: user ?? null,
     // A session line with no campaign pin spreads the rep's own numbers.
     rotate: Boolean(input.campaignContext),
+    carrier: input.carrier ?? null,
   });
   if (!fromNumber) throw new CallServiceError('no_caller_id', 'org has no active phone number');
 
@@ -216,7 +220,8 @@ export interface DispositionInput {
 
 export async function setDisposition(
   dbh: DbHandle,
-  ctx: AuthContext,
+  /** `system`: Talkr picked it from the call itself (services/auto-disposition.ts); no rep did. */
+  ctx: Pick<AuthContext, 'orgId'> & { userId: string | null; system?: boolean },
   callId: string,
   input: DispositionInput,
 ) {
@@ -255,8 +260,10 @@ export async function setDisposition(
         wrapupCompletedAt: new Date(),
         crmSyncStatus: call.leadId ? 'pending' : 'none',
       })
-      .where(eq(schema.calls.id, callId))
+      // Talkr's own pick never replaces one a rep or the CRM made meanwhile.
+      .where(and(eq(schema.calls.id, callId), ctx.system ? isNull(schema.calls.dispositionId) : undefined))
       .returning();
+    if (!rows[0]) throw new CallServiceError('already_disposed', 'the call already has a disposition');
 
     // DNC disposition writes suppression immediately (docs/security.md §9).
     if (disposition.addsSuppression) {
@@ -312,22 +319,22 @@ export async function setDisposition(
 
     await writeAudit(tx, {
       orgId: ctx.orgId,
-      actorType: 'user',
+      actorType: ctx.system ? 'system' : 'user',
       actorId: ctx.userId,
       action: 'call.disposition',
       objectType: 'call',
       objectId: call.id,
-      metadata: { disposition: disposition.slug, addsSuppression: disposition.addsSuppression },
+      metadata: { disposition: disposition.slug, addsSuppression: disposition.addsSuppression, auto: !!ctx.system },
       correlationId: call.correlationId,
     });
 
-    return rows[0]!;
+    return rows[0];
   });
 
   await publishBusEvent(dbh.pool, {
     type: 'call.wrapup',
     orgId: ctx.orgId,
-    userId: ctx.userId,
+    userId: ctx.userId ?? undefined,
     callId: call.id,
     status: updated.status,
   }).catch(() => undefined);

@@ -11,6 +11,7 @@
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
+  TelnyxApiError,
   TelnyxVoiceProvider,
   flattenMessagingEvent,
   idempotencyKeyFor,
@@ -280,6 +281,26 @@ describe('Telnyx REST', () => {
     );
     return { provider, calls };
   }
+
+  it('abandons a request Telnyx never answers, as a 408 TelnyxApiError', async () => {
+    const provider = new TelnyxVoiceProvider(
+      { apiKey: 'KEY', publicKey: keypair().publicKeyBase64, accountId: 'acct', texmlApplicationId: 'app', sipConnectionId: 'conn', messagingProfileId: 'profile-1' },
+      {
+        requestTimeoutMs: 20,
+        // A transport that only ever settles when its signal aborts, like a hung socket.
+        fetchImpl: ((_url: string | URL | Request, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason));
+          })) as typeof fetch,
+      },
+    );
+    const err = await provider
+      .createCall({ from: '+12165550100', to: 'sip:gencred@sip.telnyx.com', answerUrl: 'https://x.test/a', statusCallbackUrl: 'https://x.test/s' })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(TelnyxApiError);
+    expect((err as TelnyxApiError).status).toBe(408);
+    expect((err as TelnyxApiError).message).toMatch(/timed out after 20ms/);
+  });
 
   it('holds a participant on the TeXML REST surface, by conference id, with the Bearer key', async () => {
     const { provider, calls } = providerWith(() => new Response('{}', { status: 200 }));

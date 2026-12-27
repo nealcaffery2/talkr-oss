@@ -29,7 +29,7 @@
  * case where the fallback must be free to try again.
  */
 
-import { and, eq, isNull, ne } from 'drizzle-orm';
+import { and, eq, isNull, ne, sql } from 'drizzle-orm';
 import {
   callIdFromRoomName,
   customerParticipantParams,
@@ -156,8 +156,174 @@ export async function dialCustomerIntoConference(
   return { dialed: true, providerParticipantId: added.providerParticipantId };
 }
 
+/**
+ * EARLY_CUSTOMER_DIAL: ring the far end while the rep's browser leg is still
+ * connecting, instead of after it has joined the room. `1` is everyone; a
+ * comma-separated list of user ids is those reps only (to try it on one line
+ * before the floor gets it). Unset or `0`, nothing here runs.
+ */
+export const earlyCustomerDialEnabled = (userId?: string | null): boolean => {
+  const v = (process.env.EARLY_CUSTOMER_DIAL ?? '').trim();
+  return v === '1' || (!!userId && v.split(',').map((s) => s.trim()).includes(userId));
+};
+
+/** Marks the status callbacks of a call dialed this way (`&dial=early`). */
+export const EARLY_DIAL_QUERY = 'dial=early';
+
+/** The room TeXML the far end runs when they pick up: the same room the rep's leg joins, by name. */
+export function customerJoinTexml(provider: VoiceProvider, publicBaseUrl: string, callId: string): { contentType: string; body: string } {
+  return provider.buildConferenceResponse({
+    roomName: conferenceRoomName(callId),
+    // Whoever is first starts the room. The rep is nearly always first; a
+    // seller who beats them waits in silence for the second or two it takes.
+    startConferenceOnEnter: true,
+    endConferenceOnExit: true,
+    statusCallbackUrl: `${publicBaseUrl}/webhooks/telnyx/conference-status`,
+    // A room takes its recording from the party that creates it, so both carry it.
+    record: true,
+    recordingStatusCallbackUrl: `${publicBaseUrl}/webhooks/telnyx/recording-status?call=${encodeURIComponent(callId)}`,
+  });
+}
+
+/**
+ * Ring the far end as a call of its own that joins the room by name when they
+ * answer, started when the rep's browser reports it is ringing (the softphone
+ * is alive and about to answer). The participant-add in
+ * `dialCustomerIntoConference` cannot run this early: Telnyx addresses a room
+ * by an id that exists only once a leg is in it, which is three to four
+ * seconds later. Same claim, so the join hook and the fallback job stand down;
+ * a dial the carrier refused releases the claim and they ring the seller the
+ * old way. Throws only when the carrier refused.
+ */
+export async function dialCustomerEarly(deps: CustomerDialDeps, callId: string): Promise<CustomerDialOutcome> {
+  const { dbh, provider, config, logger } = deps;
+  const call = (await dbh.db.select().from(schema.calls).where(eq(schema.calls.id, callId)).limit(1))[0];
+  if (!call || call.direction !== 'outbound' || !shouldDialCustomer({ status: call.status, endedAt: call.endedAt })) {
+    return { dialed: false, reason: 'call_over' };
+  }
+  if (!(await claimDial(dbh, call, true))) return { dialed: false, reason: 'claimed_elsewhere' };
+
+  const base = config.PUBLIC_BASE_URL;
+  const q = `call=${encodeURIComponent(call.id)}`;
+  let dial;
+  try {
+    dial = await provider.createCall({
+      from: call.fromNumber,
+      to: call.toNumber,
+      answerUrl: `${base}/twiml/customer-join?${q}`,
+      answerUrlMethod: 'POST',
+      answerTexml: customerJoinTexml(provider, base, call.id).body,
+      statusCallbackUrl: `${base}/webhooks/telnyx/voice-status?${q}&leg=pstn&${EARLY_DIAL_QUERY}`,
+      timeoutSeconds: 30,
+    });
+  } catch (err) {
+    await releaseDial(dbh, call).catch(() => undefined);
+    throw err;
+  }
+  // The carrier may not name the leg here; its first status callback does (noteEarlyCustomerLeg).
+  if (dial.providerCallId) await rosterCustomer(dbh, call, dial.providerCallId);
+  logger.info({ callId: call.id, participant: dial.providerCallId || null }, 'customer dialed early');
+  return { dialed: true, providerParticipantId: dial.providerCallId };
+}
+
+/**
+ * The rep's own leg just answered on a call whose seller was dialed early.
+ *
+ * The browser tells "the seller picked up" from a `call.answered` journaled
+ * after the dial claim (Clozr lib/ring-guard.ts `sellerState`): true while the
+ * claim came after the rep's leg answered, and false now that it comes before.
+ * Read as written, the rep's own answer stopped their ringback four seconds in
+ * and they sat in silence while the seller's phone rang (2026-11-25, minutes
+ * after early dialing went live). So the claim is re-timed to the rep's
+ * answer: every later `call.answered` is the seller's again. Not when an
+ * answer is already on the journal: that one is the seller's (they picked up
+ * before the rep's leg was in), and the claim must stay behind it.
+ */
+export async function markEarlyDialRepAnswered(dbh: DbHandle, callId: string): Promise<void> {
+  await dbh.db.execute(sql`
+    UPDATE call_events SET occurred_at = now()
+    WHERE call_id = ${callId} AND dedupe_token = ${customerDialClaimToken(callId)}
+      AND NOT EXISTS (SELECT 1 FROM call_events a WHERE a.call_id = ${callId} AND a.event_type = 'call.answered')`);
+}
+
+/** The far end's row on the call's roster, once. */
+async function rosterCustomer(dbh: DbHandle, call: CallRow, legSid: string): Promise<void> {
+  await dbh.db
+    .insert(schema.callParticipants)
+    .values({
+      orgId: call.orgId,
+      callId: call.id,
+      roomName: conferenceRoomName(call.id),
+      providerParticipantId: legSid,
+      role: 'customer',
+      state: 'ringing',
+      address: call.toNumber,
+      label: call.toNumber,
+    })
+    .onConflictDoNothing({ target: schema.callParticipants.providerParticipantId });
+}
+
+/**
+ * A status callback of an early-dialed far end. Puts the leg on the roster
+ * the first time it is seen (the dial may have returned no id), and if the
+ * call is already over (the rep hung up, or their browser leg failed, before
+ * this leg had an id to cancel) stops it ringing now.
+ */
+export async function noteEarlyCustomerLeg(deps: CustomerDialDeps, callId: string, legSid: string): Promise<void> {
+  const { dbh, provider, logger } = deps;
+  const call = (await dbh.db.select().from(schema.calls).where(eq(schema.calls.id, callId)).limit(1))[0];
+  if (!call) return;
+  await rosterCustomer(dbh, call, legSid);
+  if (shouldDialCustomer({ status: call.status, endedAt: call.endedAt })) return;
+  await provider.cancelCall(legSid).catch(() => provider.hangupCall(legSid));
+  await dbh.db
+    .update(schema.callParticipants)
+    .set({ state: 'left', leftAt: new Date() })
+    .where(eq(schema.callParticipants.providerParticipantId, legSid));
+  logger.info({ callId, participant: legSid }, 'early-dialed party stopped: the call was already over');
+}
+
+/**
+ * The rep's browser leg ended without ever entering the room (they hung up
+ * while connecting, the microphone was refused, the softphone never
+ * answered). No room means no conference-end to cancel the far end
+ * (`cancelRingingOnRoomEnd`), so whoever was dialed early is stopped here:
+ * cancelled if still ringing, hung up if they had already answered into a
+ * room nobody else will join. A rep who did join is left alone; their leaving
+ * is the room's business (and a transfer hands the caller on). Returns how
+ * many were stopped.
+ */
+export async function dropEarlyCustomerIfRepNeverJoined(deps: CustomerDialDeps, callId: string): Promise<number> {
+  const { dbh, provider, logger } = deps;
+  const roster = await dbh.db
+    .select({
+      id: schema.callParticipants.id,
+      sid: schema.callParticipants.providerParticipantId,
+      role: schema.callParticipants.role,
+      state: schema.callParticipants.state,
+      joinedAt: schema.callParticipants.joinedAt,
+    })
+    .from(schema.callParticipants)
+    .where(eq(schema.callParticipants.callId, callId));
+  if (roster.some((p) => p.role === 'agent' && p.joinedAt)) return 0;
+  let stopped = 0;
+  for (const p of roster) {
+    if (p.role === 'agent' || p.state === 'left' || !p.sid) continue;
+    try {
+      await provider.cancelCall(p.sid).catch(() => provider.hangupCall(p.sid!));
+    } catch (err) {
+      logger.warn({ callId, participant: p.sid, err: (err as Error).message }, 'early-dialed party not stopped');
+      continue;
+    }
+    await dbh.db.update(schema.callParticipants).set({ state: 'left', leftAt: new Date() }).where(eq(schema.callParticipants.id, p.id));
+    stopped += 1;
+  }
+  if (stopped) logger.info({ callId, stopped }, 'early-dialed parties stopped: the rep never joined');
+  return stopped;
+}
+
 /** Win the right to dial, or discover somebody else already has it. */
-async function claimDial(dbh: DbHandle, call: CallRow): Promise<boolean> {
+async function claimDial(dbh: DbHandle, call: CallRow, early = false): Promise<boolean> {
   const claimed = await dbh.db
     .insert(schema.callEvents)
     .values({
@@ -167,7 +333,7 @@ async function claimDial(dbh: DbHandle, call: CallRow): Promise<boolean> {
       occurredAt: new Date(),
       source: 'system',
       dedupeToken: customerDialClaimToken(call.id),
-      payload: { to: call.toNumber },
+      payload: { to: call.toNumber, ...(early ? { early: true } : {}) },
     })
     .onConflictDoNothing()
     .returning({ id: schema.callEvents.id });
@@ -220,6 +386,8 @@ export async function dialCustomerOnAgentJoin(
   // Whatever else happens, the provider now knows this room's id.
   if (params.ConferenceSid) provider.rememberConferenceSid?.(friendlyName, params.ConferenceSid);
   if (call.direction !== 'outbound') return { dialed: false, reason: 'not_outbound' };
+  // A dialer bridge moved into a room for a transfer: both parties are already there.
+  if ((call.raw as { promotedRoom?: unknown } | null)?.promotedRoom) return { dialed: false, reason: 'not_the_agent' };
 
   const legSid = params.CallSid;
   if (!legSid) return { dialed: false, reason: 'not_the_agent' };

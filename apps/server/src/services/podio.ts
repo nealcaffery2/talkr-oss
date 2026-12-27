@@ -40,7 +40,8 @@ export class RealPodioClient implements PodioClient {
 
   private async token(): Promise<string> {
     if (this.accessToken && Date.now() < this.tokenExpiresAt - 60_000) return this.accessToken;
-    const res = await this.fetchImpl('https://api.podio.com/oauth/token', {
+    const doFetch = this.fetchImpl;
+    const res = await doFetch('https://api.podio.com/oauth/token', {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
@@ -60,7 +61,8 @@ export class RealPodioClient implements PodioClient {
 
   async addCommentToItem(itemId: string, text: string): Promise<{ commentId: string }> {
     const token = await this.token();
-    const res = await this.fetchImpl(`https://api.podio.com/comment/item/${itemId}/`, {
+    const doFetch = this.fetchImpl;
+    const res = await doFetch(`https://api.podio.com/comment/item/${itemId}/`, {
       method: 'POST',
       headers: {
         authorization: `OAuth2 ${token}`,

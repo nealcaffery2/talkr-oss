@@ -34,7 +34,7 @@ export interface Session {
   origin?: 'clozr';
 }
 
-export const DEFAULT_API_URL = 'https://api.talkr.example.com';
+export const DEFAULT_API_URL: string = (import.meta.env?.VITE_TALKR_API_URL || 'https://api.talkr.example.com').replace(/\/+$/, '');
 
 /** Popup/side panel/offscreen → service worker. */
 export type SessionRequest =

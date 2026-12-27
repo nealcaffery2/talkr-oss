@@ -20,6 +20,8 @@ export default defineConfig({
     outDir: 'dist',
     // The main build has already written dist; this adds to it.
     emptyOutDir: false,
+    // The first build already copied public/ and may have edited the manifest.
+    copyPublicDir: false,
     target: 'chrome116',
     lib: {
       entry: dir('./src/content/main.ts'),

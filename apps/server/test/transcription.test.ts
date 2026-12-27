@@ -160,6 +160,7 @@ describe('summarizeTranscript', () => {
     objections: ['thinks the offer will be low'],
     next_step: 'Sam calls back Monday with a number',
     sentiment: 'neutral',
+    outcome: 'follow_up',
   };
 
   it('posts a structured-output request and returns the validated notes', async () => {
@@ -196,6 +197,7 @@ describe('summarizeTranscript', () => {
     expect(body.messages[0]!.content).toContain('Call: outbound, with Pat Owner, 5 min.');
 
     expect(result.model).toBe('claude-sonnet-5');
+    expect(result.outcome).toBe('follow_up');
     expect(result.next_step).toBe(notes.next_step);
     expect(result.usage).toEqual({ input_tokens: 900, output_tokens: 120 });
   });

@@ -17,14 +17,15 @@
  * database — a live read of a call in flight is not a record.
  */
 
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import type { Permission } from '@talkr/core';
+import { AI_CALL_OUTCOMES, type Permission } from '@talkr/core';
 import { schema } from '@talkr/db';
 import type { AppDeps } from '../app.js';
 import { hasPermission } from '../auth.js';
-import { ANTHROPIC_URL, ANTHROPIC_VERSION, supportsEffort } from '../services/transcription.js';
+import { ANTHROPIC_URL, ANTHROPIC_VERSION, OUTCOME_DESCRIPTION, supportsEffort } from '../services/transcription.js';
+import { applyAutoDisposition } from '../services/auto-disposition.js';
 
 function requirePermission(permission: Permission) {
   return async (req: FastifyRequest, reply: FastifyReply) => {
@@ -111,8 +112,10 @@ const SUMMARY_JSON_SCHEMA = {
     condition: { ...nullableString },
     follow_up: { ...nullableString, description: 'The agreed next contact: when and about what. Null if none agreed.' },
     suggested_task: { ...nullableString, description: 'One concrete task for the rep, imperative, under 12 words. Null if nothing to do.' },
+    outcome: { type: 'string', enum: [...AI_CALL_OUTCOMES], description: OUTCOME_DESCRIPTION },
+    follow_up_at: { ...nullableString, description: 'The agreed next contact or walkthrough time as an ISO 8601 date-time in the seller local time, when a specific day was agreed. Null otherwise.' },
   },
-  required: ['summary', 'sentiment', 'motivation', 'timeline', 'price_expectation', 'objection', 'condition', 'follow_up', 'suggested_task'],
+  required: ['summary', 'sentiment', 'motivation', 'timeline', 'price_expectation', 'objection', 'condition', 'follow_up', 'suggested_task', 'outcome', 'follow_up_at'],
   additionalProperties: false,
 } as const;
 
@@ -221,6 +224,7 @@ export function registerLiveIntelRoutes(app: FastifyInstance, deps: AppDeps): vo
       context?.notes ? `CRM notes: ${context.notes}` : null,
       context?.mao ? `Internal MAO (never disclose): ${context.mao}` : null,
       elapsed_seconds != null ? `Elapsed: ${Math.floor(elapsed_seconds / 60)}m ${elapsed_seconds % 60}s` : null,
+      mode === 'summary' ? `Now: ${new Date().toISOString()} (sellers are in US Central time unless the property says otherwise)` : null,
     ]
       .filter(Boolean)
       .join('\n');
@@ -270,6 +274,14 @@ export function registerLiveIntelRoutes(app: FastifyInstance, deps: AppDeps): vo
       data = JSON.parse(text) as Record<string, unknown>;
     } catch {
       return reply.code(502).send({ error: 'ai_error', message: 'response was not JSON' });
+    }
+    // The verdict is the call's disposition once it has ended, unless one is set
+    // (services/auto-disposition.ts reads raw.aiOutcome; the transcript's own verdict wins).
+    if (mode === 'summary' && typeof data.outcome === 'string' && (AI_CALL_OUTCOMES as readonly string[]).includes(data.outcome)) {
+      await dbh.db
+        .execute(sql`UPDATE calls SET raw = coalesce(raw, '{}'::jsonb) || jsonb_build_object('aiOutcome', ${data.outcome}::text) WHERE id = ${call.id}`)
+        .catch(() => undefined);
+      await applyAutoDisposition(dbh, call.id).catch(() => undefined);
     }
     return { mode, model: msg.model, talk_ratio: talkRatio(turns), ...data };
   });

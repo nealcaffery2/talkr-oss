@@ -70,7 +70,7 @@ describe('send path', () => {
     const sent = ctx.sentMessages.at(-1)!;
     expect(sent.to).toBe(DEST);
     expect(sent.from).toBe(OUR_NUMBER);
-    expect(sent.body).toBe('Hi — Riley with Your Company here.');
+    expect(sent.body).toBe('Hi, Riley with Your Company here.');
     expect(sent.statusCallbackUrl).toBe('https://talkr.test/webhooks/telnyx/sms-status');
 
     const row = await messageById(body.message.id);
@@ -169,6 +169,13 @@ describe('status callback lifecycle', () => {
   });
 
   it('a landline (Telnyx 40001) is suppressed, and the next text is refused before the carrier', async () => {
+    const sub = await ctx.app.inject({
+      method: 'POST',
+      url: '/v1/admin/webhook-subscriptions',
+      headers: adminAuth,
+      payload: { url: 'https://clozr.test/hook', event_types: ['message.failed'] },
+    });
+    expect(sub.statusCode).toBe(201);
     const res = await send({ to_number: DEST_LANDLINE, body: 'to a landline' });
     await ctx.runner.drain();
     const sid = (await messageById((res.json() as { message: { id: string } }).message.id)).providerMessageSid!;
@@ -181,9 +188,19 @@ describe('status callback lifecycle', () => {
     expect(supp[0]!.reason).toBe('not_textable');
     expect(supp[0]!.channel).toBe('sms');
 
+    // Subscribers hear about it whoever sent the text (Clozr marks the number landline).
+    const failed = await ctx.dbh.db.select().from(schema.webhookDeliveries)
+      .where(eq(schema.webhookDeliveries.eventType, 'message.failed'));
+    expect(failed).toHaveLength(1);
+    expect(failed[0]!.payload).toMatchObject({
+      type: 'message.failed',
+      data: { to_number: DEST_LANDLINE, status: 'failed', error_code: '40001', not_textable: true },
+    });
+
     const sentBefore = ctx.sentMessages.length;
     const again = await send({ to_number: DEST_LANDLINE, body: 'second try' });
     expect(again.statusCode).toBe(422);
+    expect(again.json()).toMatchObject({ error: 'suppressed', reason: 'not_textable' });
     expect((again.json() as { message: string }).message).toMatch(/cannot receive texts/);
     await ctx.runner.drain();
     expect(ctx.sentMessages.length).toBe(sentBefore);

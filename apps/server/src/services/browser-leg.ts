@@ -24,6 +24,7 @@ import {
   conferenceRoomName,
   holdMusicWaitUrl,
   readHoldMusic,
+  wantsAmd,
   type VoiceProvider,
 } from '@talkr/core';
 import { enqueueJob, schema, type DbHandle } from '@talkr/db';
@@ -32,7 +33,7 @@ import type { Config } from '../config.js';
 import type { Logger } from '../logger.js';
 import { CallServiceError } from './calls.js';
 import { clientAddressFor } from './client-address.js';
-import { CONFERENCE_DIAL_FALLBACK_DELAY_MS } from './conference-dial.js';
+import { CONFERENCE_DIAL_FALLBACK_DELAY_MS, EARLY_DIAL_QUERY, earlyCustomerDialEnabled } from './conference-dial.js';
 
 export type BrowserLegResult = {
   /** Which side opens the media leg; the client keys its softphone on this. */
@@ -55,6 +56,22 @@ function carrierRefusal(err: unknown): string {
     }
   }
   return `Carrier refused the browser leg: ${message}`;
+}
+
+/** Telnyx counts dial attempts per second; a moment later the same dial goes through. */
+const DIAL_RETRY_DELAY_MS = 1_000;
+
+/**
+ * True only when the carrier turned the dial away before placing it: 429 (dial
+ * rate exceeded) or 503. Those are safe to send again. A timeout, a dropped
+ * connection or any other 5xx is not: Telnyx may have placed the call, its
+ * TeXML dial takes no idempotency key, and a second dial would ring the rep's
+ * browser twice (two legs in the room, or a second ring that times out as
+ * no-answer and fails a call that is live). Those fail as before.
+ */
+function dialWasNotPlaced(err: unknown): boolean {
+  const status = (err as { status?: unknown })?.status;
+  return status === 429 || status === 503;
 }
 
 export async function ringBrowserForCall(
@@ -113,16 +130,27 @@ export async function ringBrowserForCall(
     }).body;
   }
 
-  let dial;
-  try {
-    dial = await provider.createCall({
+  // The far end is rung when this leg reports ringing, not after it joins the
+  // room (services/conference-dial.ts, dialCustomerEarly). Not on a call that
+  // asked for answering-machine detection: that rides on the participant-add.
+  const early = Boolean(answerTexml) && earlyCustomerDialEnabled(call.userId) && !wantsAmd(call.raw);
+  const placeDial = () =>
+    provider.createCall({
       from: call.fromNumber,
       to: address,
       answerUrl,
       answerUrlMethod: 'POST',
       answerTexml,
-      statusCallbackUrl: `${publicBaseUrl}/webhooks/telnyx/voice-status?call=${encodeURIComponent(call.id)}&leg=client`,
+      statusCallbackUrl: `${publicBaseUrl}/webhooks/telnyx/voice-status?call=${encodeURIComponent(call.id)}&leg=client${early ? `&${EARLY_DIAL_QUERY}` : ''}`,
       timeoutSeconds: 30,
+    });
+  let dial;
+  try {
+    dial = await placeDial().catch(async (err: unknown) => {
+      if (!dialWasNotPlaced(err)) throw err;
+      opts?.logger?.warn({ callId: call.id, status: (err as { status?: number }).status }, 'browser leg dial turned away; retrying once');
+      await new Promise((resolve) => setTimeout(resolve, DIAL_RETRY_DELAY_MS));
+      return placeDial();
     });
   } catch (err) {
     // The carrier refused the dial outright (2026-10-27: Telnyx 403 "Busy

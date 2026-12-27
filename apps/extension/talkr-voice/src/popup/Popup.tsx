@@ -1590,8 +1590,7 @@ export function Popup() {
             <Icon name="check" size={22} style={{ color: 'var(--green)' }} />
             <div style={{ font: '600 15px/1 Inter' }}>Call ended</div>
             <p style={{ font: '400 12px/1.5 Inter', color: 'var(--muted)' }}>
-              {duration(elapsed)} with {formatPhone(counterparty ?? '')}. Disposition is set in the
-              web app.
+              {duration(elapsed)} with {formatPhone(counterparty ?? '')}. Talkr logs how it went on its own.
             </p>
             <Button tone="accent" onClick={() => void dispatch({ type: 'finishWrapup' })}>
               Done

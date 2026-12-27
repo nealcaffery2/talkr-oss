@@ -62,6 +62,11 @@ export interface CampaignSettings {
    * missed you" from the person who called, not a robot.
    */
   amdVoicemailUrl?: string;
+  /**
+   * Which of the carrier's detectors listens. `regular` judges by timing and
+   * rarely names a machine (voicemails tend to come back `unknown`); `premium` listens to the audio and hears the beep.
+   */
+  amdDetection?: 'regular' | 'premium';
 }
 
 export interface ResolvedCampaignSettings {
@@ -78,6 +83,7 @@ export interface ResolvedCampaignSettings {
   amdAction: 'hangup' | 'voicemail_drop';
   amdVoicemailText: string;
   amdVoicemailUrl: string | null;
+  amdDetection: 'regular' | 'premium';
 }
 
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -117,6 +123,7 @@ export function resolveCampaignSettings(raw: CampaignSettings | null | undefined
         : 'Sorry we missed you. We will try to reach you again. Goodbye.',
     amdVoicemailUrl:
       typeof s.amdVoicemailUrl === 'string' && /^https:\/\//.test(s.amdVoicemailUrl) ? s.amdVoicemailUrl : null,
+    amdDetection: s.amdDetection === 'premium' ? 'premium' : 'regular',
   };
 }
 
@@ -394,6 +401,73 @@ export function effectiveLineCount(
 export function isMachineAnsweredBy(answeredBy: string | null | undefined): boolean {
   if (!answeredBy) return false;
   return answeredBy === 'machine' || answeredBy.startsWith('machine_') || answeredBy === 'fax';
+}
+
+/**
+ * Whether a call's recording is worth sending to Deepgram: a person was on
+ * the line. A call that never connected (no answer, busy, failed, canceled)
+ * recorded only the rep's room while it rang; a machine, a voicemail drop or
+ * an abandoned answer recorded a greeting. A call still in flight passes.
+ */
+export function callHadConversation(c: { status: string; raw: Record<string, unknown> | null }): boolean {
+  if (c.status === 'no_answer' || c.status === 'busy' || c.status === 'failed' || c.status === 'canceled') return false;
+  const raw = c.raw ?? {};
+  if (isMachineAnsweredBy(raw.amdResult as string | undefined)) return false;
+  if (typeof raw.vmDropUrl === 'string' || raw.voicemailLeft === true || raw.abandoned === true) return false;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Automatic disposition: no rep picks how a call went (2026-11-24)
+// ---------------------------------------------------------------------------
+
+/** What the call notes model says happened on a call it heard (services/transcription.ts). */
+export const AI_CALL_OUTCOMES = [
+  'no_conversation', 'voicemail', 'wrong_number', 'do_not_call', 'not_interested', 'follow_up', 'appointment', 'offer',
+] as const;
+export type AiCallOutcome = (typeof AI_CALL_OUTCOMES)[number];
+
+const AI_OUTCOME_SLUG: Record<AiCallOutcome, string> = {
+  no_conversation: 'no_answer',
+  voicemail: 'voicemail',
+  wrong_number: 'wrong_number',
+  do_not_call: 'dnc',
+  not_interested: 'not_interested',
+  follow_up: 'follow_up',
+  appointment: 'appointment',
+  offer: 'offer_made',
+};
+
+/** Under this many seconds live with a person, nobody talked: a pick-up and hang-up. */
+export const AUTO_DISPOSITION_MIN_TALK_SECONDS = 10;
+
+export interface AutoDispositionInput {
+  status: string;
+  answeredAt: Date | null;
+  durationSeconds: number | null;
+  /** calls.raw: amdResult, vmDropUrl, abandoned, voicemailLeft, aiOutcome (the live summary's verdict). */
+  raw: Record<string, unknown> | null;
+  /** The call notes model's verdict, once the recording is transcribed. */
+  ai?: AiCallOutcome | null;
+}
+
+/**
+ * The disposition slug a finished call earns from what the carrier, the
+ * machine detector and the transcript already know, or null when only the
+ * transcript can tell (a person answered and talked) and it has not come in.
+ */
+export function autoDispositionSlug(c: AutoDispositionInput): string | null {
+  const raw = c.raw ?? {};
+  // The transcript's verdict, else the one the live summary gave at hang-up.
+  const live = (AI_CALL_OUTCOMES as readonly string[]).includes(raw.aiOutcome as string) ? (raw.aiOutcome as AiCallOutcome) : null;
+  const ai = c.ai ?? live;
+  if (ai) return AI_OUTCOME_SLUG[ai];
+  if (typeof raw.vmDropUrl === 'string' || isMachineAnsweredBy(raw.amdResult as string | undefined)) return 'voicemail';
+  if (raw.voicemailLeft === true) return 'voicemail';
+  if (!c.answeredAt || c.status !== 'completed') return 'no_answer';
+  if (raw.abandoned === true) return 'no_answer';
+  if ((c.durationSeconds ?? 0) < AUTO_DISPOSITION_MIN_TALK_SECONDS) return 'no_answer';
+  return null;
 }
 
 // ---------------------------------------------------------------------------

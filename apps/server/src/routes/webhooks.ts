@@ -18,7 +18,12 @@ import {
   CONFERENCE_DIAL_FALLBACK_DELAY_MS,
   dialCustomerIntoConference,
   cancelRingingOnRoomEnd,
+  customerJoinTexml,
+  dialCustomerEarly,
   dialCustomerOnAgentJoin,
+  dropEarlyCustomerIfRepNeverJoined,
+  markEarlyDialRepAnswered,
+  noteEarlyCustomerLeg,
 } from '../services/conference-dial.js';
 import { writeAudit } from '../services/audit.js';
 import { inboundVoiceHandlers } from './twiml-inbound.js';
@@ -59,7 +64,9 @@ export async function receiveTwilioWebhook(
     | 'campaign-answer'
     | 'campaign-bridge-complete'
     | 'conference-status'
-    | 'amd-status',
+    | 'amd-status'
+    | 'campaign-vm-drop'
+    | 'agent-leg',
   opts: { enqueueProcessing: boolean; jobType?: string },
 ): Promise<HandledWebhook> {
   const { config, dbh, provider } = deps;
@@ -153,11 +160,82 @@ export function registerWebhookRoutes(app: FastifyInstance, deps: AppDeps): void
       ? kickJob(`process-webhook:${handled.webhookEventId}`, 2_000)
       : Promise.resolve();
 
+  /**
+   * `call.answered {callId, leg}` on the stream. The status callback URL names
+   * the leg: `client` is the rep's browser, `pstn` on an outbound call is the
+   * person being called. Other legs (an added party, an inbound call's
+   * forward) are not announced.
+   */
+  async function publishAnsweredLeg(callId: string, legParam: string | undefined): Promise<void> {
+    if (legParam !== 'client' && legParam !== 'pstn') return;
+    const call = (
+      await dbh.db
+        .select({ orgId: schema.calls.orgId, userId: schema.calls.userId, direction: schema.calls.direction })
+        .from(schema.calls)
+        .where(eq(schema.calls.id, callId))
+        .limit(1)
+    )[0];
+    if (!call) return;
+    if (legParam === 'pstn' && call.direction !== 'outbound') return;
+    await publishBusEvent(dbh.pool, {
+      type: 'call.answered',
+      orgId: call.orgId,
+      userId: call.userId ?? undefined,
+      callId,
+      leg: legParam === 'client' ? 'agent' : 'customer',
+    });
+  }
+
   app.post('/webhooks/telnyx/voice-status', async (req, reply) => {
     const handled = await receiveTwilioWebhook(deps, req, 'voice-status', { enqueueProcessing: true });
     if (!handled.valid) return reply.code(403).send('invalid signature');
+    // A call whose far end is dialed early (services/conference-dial.ts). All
+    // three steps are non-fatal: the join hook and the fallback job still ring
+    // the seller the old way if the early dial did not happen.
+    const q = (req.query ?? {}) as Record<string, string>;
+    // Which side picked up, told to the browser before anything slower runs
+    // (docs/telephony-events.md §10). `call.updated` says in_progress for
+    // the rep's own leg too, so the browser could not tell the seller's
+    // answer from it without polling the call.
+    if (!handled.duplicate && q.call && handled.params.CallStatus === 'in-progress') {
+      await publishAnsweredLeg(q.call, q.leg).catch((err: Error) =>
+        logger.warn({ callId: q.call, err: err.message }, 'answered-leg bus publish failed'),
+      );
+    }
+    if (!handled.duplicate && q.dial === 'early' && q.call) {
+      const dialDeps = { dbh, provider, config, logger };
+      const status = handled.params.CallStatus;
+      try {
+        if (q.leg === 'client' && status === 'ringing') {
+          // The rep's softphone is alive and about to answer: ring the seller now.
+          await dialCustomerEarly(dialDeps, q.call);
+        } else if (q.leg === 'client' && status === 'in-progress') {
+          // Before this answer is journaled below, so the browser never sees it as the seller's.
+          await markEarlyDialRepAnswered(dbh, q.call);
+        } else if (q.leg === 'client' && ['completed', 'failed', 'busy', 'no-answer', 'canceled'].includes(status ?? '')) {
+          await dropEarlyCustomerIfRepNeverJoined(dialDeps, q.call);
+        } else if (q.leg === 'pstn' && handled.params.CallSid && (status === 'initiated' || status === 'ringing' || status === 'in-progress')) {
+          await noteEarlyCustomerLeg(dialDeps, q.call, handled.params.CallSid);
+        }
+      } catch (err) {
+        logger.warn({ callId: q.call, leg: q.leg, status, err: (err as Error).message }, 'early customer dial step failed');
+      }
+    }
     await applyNow(handled);
     return reply.code(200).send('ok');
+  });
+
+  /**
+   * The fallback answer URL of an early-dialed far end. The room TeXML rides
+   * inline on the dial, so the carrier does not normally fetch this.
+   */
+  app.post('/twiml/customer-join', async (req, reply) => {
+    const handled = await receiveTwilioWebhook(deps, req, 'twiml-outbound', { enqueueProcessing: false });
+    if (!handled.valid) return reply.code(403).send('invalid signature');
+    const callId = ((req.query ?? {}) as Record<string, string>).call;
+    if (!callId) return reply.code(400).send('missing call');
+    sendTwiml(reply, customerJoinTexml(provider, config.PUBLIC_BASE_URL, callId));
+    return reply;
   });
 
   app.post('/webhooks/telnyx/recording-status', async (req, reply) => {
@@ -176,8 +254,18 @@ export function registerWebhookRoutes(app: FastifyInstance, deps: AppDeps): void
       enqueueProcessing: true,
     });
     if (!handled.valid) return reply.code(403).send('invalid signature');
-
-    // The rep's leg just joined an outbound call's room: ring the seller now.
+    // The room ended (the rep's leg left) with the seller still ringing: cancel
+    // that ring, or they answer into a room nobody is in. Before applyNow:
+    // applying conference.ended marks every party 'left', and then nothing
+    // reads as ringing any more, so the person called answers into dead air.
+    if (!handled.duplicate && handled.params.StatusCallbackEvent === 'conference-end') {
+      await cancelRingingOnRoomEnd({ dbh, provider, config, logger }, handled.params).catch((err: Error) =>
+        logger.warn({ room: handled.params.FriendlyName, err: err.message }, 'cancel ringing at room end failed'),
+      );
+    }
+    // The rep's leg just joined an outbound call's room: ring the seller now,
+    // before the roster catches up below (that wait is up to two seconds, and
+    // the seller's phone was not ringing during it).
     // Telnyx only lets us address a room by its id, which exists from this
     // moment on (the callback carries it), so this is the earliest the dial
     // can happen. Inline for the same reason outbound-dial dials inline — the
@@ -196,13 +284,10 @@ export function registerWebhookRoutes(app: FastifyInstance, deps: AppDeps): void
         );
       }
     }
-    // The room ended (the rep's leg left) with the seller still ringing: cancel
-    // that ring, or they answer into a room nobody is in.
-    if (!handled.duplicate && handled.params.StatusCallbackEvent === 'conference-end') {
-      await cancelRingingOnRoomEnd({ dbh, provider, config, logger }, handled.params).catch((err: Error) =>
-        logger.warn({ room: handled.params.FriendlyName, err: err.message }, 'cancel ringing at room end failed'),
-      );
-    }
+    // Roster changes (join, leave, hold) land now, not on the next minute
+    // tick: transfer and monitoring read the roster, and a stale join applied
+    // after a hold flipped the held customer back to joined.
+    await applyNow(handled);
     return reply.code(200).send('ok');
   });
 

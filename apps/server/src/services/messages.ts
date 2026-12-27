@@ -16,6 +16,7 @@ import {
   isWithinSmsSendWindow,
   normalizePhone,
   parseSmsKeyword,
+  plainSms,
   reduceMessageStatus,
   renderMessageBody,
   smsSegments,
@@ -48,6 +49,8 @@ export class MessageServiceError extends Error {
       | 'not_found'
       | 'number_protected',
     message: string,
+    /** For 'suppressed': the suppression record's reason (stop, not_textable, ...). */
+    public readonly reason?: string,
   ) {
     super(message);
   }
@@ -136,6 +139,7 @@ export async function sendMessage(dbh: DbHandle, ctx: AuthContext, input: SendMe
       suppressed.reason === 'not_textable'
         ? 'destination cannot receive texts (landline or invalid number, per the carrier); sending is blocked'
         : 'destination has opted out of SMS (suppression list); sending is blocked',
+      suppressed.reason ?? undefined,
     );
   }
 
@@ -166,7 +170,7 @@ export async function sendMessage(dbh: DbHandle, ctx: AuthContext, input: SendMe
     phoneE164: toNumber,
   });
   const templateId = template?.id ?? null;
-  const body = renderMessageBody(template ? template.body : input.body ?? '', vars);
+  const body = plainSms(renderMessageBody(template ? template.body : input.body ?? '', vars));
 
   // An MMS may carry no text at all; an SMS may not.
   if (body.trim().length === 0 && mediaUrls.length === 0) {
@@ -364,7 +368,7 @@ export async function previewMessage(
     orgName: org.name,
     phoneE164: target.toNumber,
   });
-  const body = renderMessageBody(raw, vars);
+  const body = plainSms(renderMessageBody(raw, vars));
   const { chars, segments } = smsSegments(body);
   return {
     body,
@@ -677,27 +681,43 @@ export interface ApplyMessageResult {
  * per message, so a second read receipt (or a replay) never re-sends.
  */
 async function fanOutMessageRead(tx: DbTx, message: MessageRow): Promise<void> {
+  const readAt = message.readAt ?? new Date();
+  await fanOutMessage(tx, message, 'message.read', readAt, { status: 'read', read_at: readAt.toISOString() });
+}
+
+/**
+ * One public message event to every active subscription that asked for it,
+ * once per message (the event id is `<type>:<message id>`).
+ * `message.failed` carries `not_textable: true` when the carrier said the
+ * number can never take a text (it is suppressed for SMS in the same step).
+ */
+async function fanOutMessage(
+  tx: DbTx,
+  message: MessageRow,
+  type: 'message.read' | 'message.failed',
+  at: Date,
+  extra: Record<string, unknown>,
+): Promise<void> {
   const subs = await tx
     .select()
     .from(schema.webhookSubscriptions)
     .where(and(eq(schema.webhookSubscriptions.orgId, message.orgId), eq(schema.webhookSubscriptions.active, true)));
-  const wanted = subs.filter((s) => Array.isArray(s.eventTypes) && (s.eventTypes as string[]).includes('message.read'));
+  const wanted = subs.filter((s) => Array.isArray(s.eventTypes) && (s.eventTypes as string[]).includes(type));
   if (wanted.length === 0) return;
   const conversation = (
     await tx.select().from(schema.conversations).where(eq(schema.conversations.id, message.conversationId)).limit(1)
   )[0];
-  const readAt = message.readAt ?? new Date();
-  const eventId = `message.read:${message.id}`;
+  const eventId = `${type}:${message.id}`;
   const envelope = {
     id: eventId,
-    type: 'message.read',
-    occurredAt: readAt.toISOString(),
-    data: { ...serializeMessage(message, conversation ?? null), status: 'read', read_at: readAt.toISOString() },
+    type,
+    occurredAt: at.toISOString(),
+    data: { ...serializeMessage(message, conversation ?? null), ...extra },
   };
   for (const sub of wanted) {
     const inserted = await tx
       .insert(schema.webhookDeliveries)
-      .values({ orgId: message.orgId, subscriptionId: sub.id, eventId, eventType: 'message.read', payload: envelope })
+      .values({ orgId: message.orgId, subscriptionId: sub.id, eventId, eventType: type, payload: envelope })
       .onConflictDoNothing()
       .returning({ id: schema.webhookDeliveries.id });
     const deliveryId = inserted[0]?.id;
@@ -949,7 +969,8 @@ async function applyMessageStatus(
     // Self-heal: the carrier says this number can never take a text, so it
     // is suppressed for SMS now and the next send is refused before it
     // reaches the carrier. START does not lift it (that clears 'stop' only).
-    if (change.failedAt && isUnreachableDestination(change.errorCode ?? event.data.errorCode)) {
+    const notTextable = Boolean(change.failedAt && isUnreachableDestination(change.errorCode ?? event.data.errorCode));
+    if (notTextable) {
       const convo = (
         await tx
           .select({ theirNumber: schema.conversations.theirNumber })
@@ -976,6 +997,11 @@ async function applyMessageStatus(
     // in this transaction so it goes out exactly once (docs/public-api.md §7).
     if (change.readAt) {
       await fanOutMessageRead(tx, { ...message, ...update } as MessageRow);
+    }
+    // A failed send goes out as `message.failed`, so a subscriber (Clozr) can
+    // mark a landline whatever path sent the text.
+    if (change.failedAt) {
+      await fanOutMessage(tx, { ...message, ...update } as MessageRow, 'message.failed', change.failedAt, { not_textable: notTextable });
     }
     return {
       outcome: 'applied',

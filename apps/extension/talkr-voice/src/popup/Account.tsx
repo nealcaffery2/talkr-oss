@@ -200,7 +200,7 @@ export function SignIn() {
             {busy ? 'Signing in…' : 'Sign in'}
           </Button>
           <a
-            href="https://talkr.example.com/login"
+            href={`${(import.meta.env.VITE_TALKR_WEB_URL || 'https://talkr.example.com').replace(/\/+$/, '')}/login`}
             target="_blank"
             rel="noreferrer"
             style={{ font: '600 12px/1 Inter', color: 'var(--accent)', textDecoration: 'none' }}

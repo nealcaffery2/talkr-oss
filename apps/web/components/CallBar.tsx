@@ -37,7 +37,7 @@ export function CallBar() {
     return () => clearInterval(t);
   }, [callState, startedAt]);
 
-  if (callState === 'idle' || callState === 'wrapup' || !active) return null;
+  if (callState === 'idle' || !active) return null;
 
   const statusLabel = onHold
     ? 'On hold'

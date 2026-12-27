@@ -27,6 +27,7 @@ import { stuckCallSweep } from './stuck-call-sweep.js';
 import { recordingSweep } from './recording-sweep.js';
 import { smsStatusSweep } from './sms-status-sweep.js';
 import { missedCallText } from '../services/call-flows.js';
+import { applyAutoDisposition, AUTO_DISPOSITION_FINAL_DELAY_MS } from '../services/auto-disposition.js';
 import { retryFailedTranscripts } from './transcribe-handlers.js';
 import type { RecordingMediaFetcher } from '../services/recording-media.js';
 
@@ -311,6 +312,10 @@ export const mirrorRecording: JobHandler = async (deps, job) => {
   if (recording.storagePath) return; // idempotent re-run
   if (!recording.providerUrl && !recording.providerRecordingId) return;
   if (!deps.fetchRecordingMedia) return; // mirroring disabled (no fetcher wired)
+  // A host with no disk (Cloudflare Workers) sets RECORDINGS_DIR=none: the copy
+  // had nowhere to go and every job died on mkdir. Playback never read it; the
+  // audio route serves the carrier's file.
+  if (config.RECORDINGS_DIR === 'none') return;
 
   // The carrier decides what it can actually serve: Twilio gives the .wav the
   // mirror prefers, Telnyx gives whichever container the recording was made in.
@@ -327,15 +332,30 @@ export const mirrorRecording: JobHandler = async (deps, job) => {
 };
 
 // ---------------------------------------------------------------------------
-// wrapup-timeout: auto-disposition unanswered calls so Podio still gets its
-// activity even when the rep never opens the wrap-up screen. (Scheduled by
-// Phase 2 UI later; handler exists so the contract is testable now.)
+// auto-disposition: every finished call is dispositioned from what happened
+// on it (services/auto-disposition.ts). Enqueued at the call's end; a
+// conversation waits for its transcript, then this runs once more as the
+// final look so nothing is left undispositioned.
 // ---------------------------------------------------------------------------
+export const autoDisposition: JobHandler = async (deps, job) => {
+  const { callId, final } = job.payload as { callId: string; final?: boolean };
+  const r = await applyAutoDisposition(deps.dbh, callId, { final: !!final });
+  if (r.applied || final || r.slug) return;
+  const call = (await deps.dbh.db.select({ d: schema.calls.dispositionId }).from(schema.calls).where(eq(schema.calls.id, callId)).limit(1))[0];
+  if (!call || call.d) return;
+  await enqueueJob(deps.dbh.db, {
+    jobType: 'auto-disposition',
+    payload: { callId, final: true },
+    dedupeKey: `auto-disposition-final:${callId}`,
+    runAt: new Date(Date.now() + AUTO_DISPOSITION_FINAL_DELAY_MS),
+  });
+};
 
 export const HANDLERS: Record<string, JobHandler> = {
   'process-webhook': processWebhook,
   'podio-sync-call-activity': podioSyncCallActivity,
   'reconcile-call': reconcileCall,
+  'auto-disposition': autoDisposition,
   'mirror-recording': mirrorRecording,
   // SMS (Phase 4 — docs/sms.md)
   'process-sms-webhook': processSmsWebhook,

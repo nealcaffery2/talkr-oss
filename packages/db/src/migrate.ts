@@ -20,7 +20,8 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type pg from 'pg';
 
-const DEFAULT_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'migrations');
+/** Resolved on first use: a bundled host with no files (Cloudflare Workers) has no import.meta.url. */
+const defaultDir = (): string => join(dirname(fileURLToPath(import.meta.url)), '..', 'migrations');
 const LOCK_KEY = 727272;
 /** Another instance mid-migration is worth waiting for; a stuck lock is not. */
 const LOCK_TIMEOUT_MS = 20_000;
@@ -30,7 +31,7 @@ async function appliedNames(client: pg.PoolClient): Promise<Set<string>> {
   return new Set(res.rows.map((r) => r.name as string));
 }
 
-export async function migrate(pool: pg.Pool, migrationsDir: string = DEFAULT_DIR): Promise<string[]> {
+export async function migrate(pool: pg.Pool, migrationsDir: string = defaultDir()): Promise<string[]> {
   const applied: string[] = [];
   const client = await pool.connect();
   try {

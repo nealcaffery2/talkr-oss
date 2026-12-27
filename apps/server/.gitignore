@@ -3,3 +3,5 @@
 api/*
 !api/index.mjs
 migrations/
+.cf-bundle/
+.cf-vendor/

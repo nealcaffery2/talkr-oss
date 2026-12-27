@@ -59,6 +59,8 @@ interface Booted {
 
 /** Settings baked next to the bundle, applied under any real environment. */
 function applyBakedConfig(): void {
+  // No import.meta.url on a bundled host with no files (Cloudflare Workers): nothing is baked there.
+  if (!process.env.TALKR_CONFIG_FILE && !import.meta.url) return;
   const candidate =
     process.env.TALKR_CONFIG_FILE ?? fileURLToPath(new URL('../config/deployment.json', import.meta.url));
   if (!existsSync(candidate)) return;
@@ -71,7 +73,7 @@ function applyBakedConfig(): void {
 
 let booting: Promise<Booted> | null = null;
 
-function boot(): Promise<Booted> {
+export function boot(): Promise<Booted> {
   // A boot that fails (the database was unreachable for a moment) must not
   // be remembered, or every later request on this instance fails with it.
   booting ??= bootOnce().catch((err: unknown) => {
@@ -88,10 +90,17 @@ async function bootOnce(): Promise<Booted> {
     const logger = createLogger(config.LOG_LEVEL);
     // Serverless instances come and go; a small pool per instance keeps the
     // pooler's connection budget for the instances that are actually busy.
-    let dbh = createDb(config.DATABASE_URL, { max: 3 });
+    // A host that runs as ONE long-lived instance (Cloudflare, src/cloudflare.ts)
+    // carries every request on this pool and sets DB_POOL_MAX higher.
+    const poolMax = Number(process.env.DB_POOL_MAX) || 3;
+    let dbh = createDb(config.DATABASE_URL, { max: poolMax });
     let applied: string[];
+    // A host with no files beside the bundle (Cloudflare Workers, src/cloudflare.ts)
+    // cannot read the SQL; there migrations are applied from a machine that can.
+    const runMigrations = async (pool: DbHandle['pool']): Promise<string[]> =>
+      process.env.TALKR_SKIP_MIGRATE === '1' ? [] : migrate(pool);
     try {
-      applied = await migrate(dbh.pool);
+      applied = await runMigrations(dbh.pool);
     } catch (err) {
       // A managed Postgres can sit behind one of several pooler hosts; when
       // the operator is not sure which, DATABASE_URL_FALLBACK names the other.
@@ -101,8 +110,8 @@ async function bootOnce(): Promise<Booted> {
       await dbh.close().catch(() => undefined);
       process.env.DATABASE_URL = fallback;
       config = loadConfig();
-      dbh = createDb(config.DATABASE_URL, { max: 3 });
-      applied = await migrate(dbh.pool);
+      dbh = createDb(config.DATABASE_URL, { max: poolMax });
+      applied = await runMigrations(dbh.pool);
     }
     if (applied.length > 0) logger.info({ applied }, 'migrations applied');
 
@@ -136,8 +145,13 @@ async function bootOnce(): Promise<Booted> {
         : new NullPodioClient(logger);
 
     const app = buildApp({ config, dbh, provider, podio, logger });
+    // With DB_JOB_POOL_MAX set, the queue (texts, webhook processing, sweeps)
+    // has its own connections, so a burst of sends never holds the ones a
+    // dial is waiting on. Unset, jobs share the request pool as before.
+    const jobPoolMax = Number(process.env.DB_JOB_POOL_MAX) || 0;
+    const jobDbh = jobPoolMax > 0 ? createDb(config.DATABASE_URL, { max: jobPoolMax }) : dbh;
     const runner = new JobRunner(
-      { dbh, provider, podio, config, logger, fetchRecordingMedia: makeRecordingMediaFetcher(config, provider, dbh) },
+      { dbh: jobDbh, provider, podio, config, logger, fetchRecordingMedia: makeRecordingMediaFetcher(config, provider, jobDbh) },
       HANDLERS,
       { backoffBaseMs: config.JOB_BACKOFF_BASE_MS },
     );
@@ -162,21 +176,21 @@ async function bootOnce(): Promise<Booted> {
       }
       const hour = new Date().toISOString().slice(0, 13);
       await Promise.all([
-        seedWebhookFanout(dbh.db, config.WEBHOOK_FANOUT_INTERVAL_MS),
-        seedDialerWatch(dbh.db, config.DIALER_WATCH_INTERVAL_MS),
-        seedWorkflowFanout(dbh.db, config.WORKFLOW_FANOUT_INTERVAL_MS),
-        enqueueJob(dbh.db, { jobType: 'extract-provider-costs', payload: {}, dedupeKey: `extract-provider-costs:${hour}` }),
-        enqueueJob(dbh.db, { jobType: 'workflow-time-sweep', payload: {}, dedupeKey: `workflow-time-sweep:${hour}` }),
-        scheduleContactTemperatureSweep(dbh.db),
+        seedWebhookFanout(jobDbh.db, config.WEBHOOK_FANOUT_INTERVAL_MS),
+        seedDialerWatch(jobDbh.db, config.DIALER_WATCH_INTERVAL_MS),
+        seedWorkflowFanout(jobDbh.db, config.WORKFLOW_FANOUT_INTERVAL_MS),
+        enqueueJob(jobDbh.db, { jobType: 'extract-provider-costs', payload: {}, dedupeKey: `extract-provider-costs:${hour}` }),
+        enqueueJob(jobDbh.db, { jobType: 'workflow-time-sweep', payload: {}, dedupeKey: `workflow-time-sweep:${hour}` }),
+        scheduleContactTemperatureSweep(jobDbh.db),
         // Transcripts that failed on carrier media, re-queued within minutes
         // (docs/transcription.md §1).
-        scheduleTranscriptRetrySweep(dbh.db),
+        scheduleTranscriptRetrySweep(jobDbh.db),
         // Outbound calls no carrier status ever ended (worker/stuck-call-sweep).
-        scheduleStuckCallSweep(dbh.db),
+        scheduleStuckCallSweep(jobDbh.db),
         // Answered calls whose recording webhook never arrived (worker/recording-sweep).
-        scheduleRecordingSweep(dbh.db),
+        scheduleRecordingSweep(jobDbh.db),
         // Texts whose delivery receipt never arrived (worker/sms-status-sweep).
-        scheduleSmsStatusSweep(dbh.db),
+        scheduleSmsStatusSweep(jobDbh.db),
       ]);
       let processed = 0;
       while (Date.now() - started < TICK_BUDGET_MS) {
