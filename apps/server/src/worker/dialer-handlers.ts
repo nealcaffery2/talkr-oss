@@ -18,6 +18,7 @@ import { and, asc, eq, gt, inArray, sql } from 'drizzle-orm';
 import {
   campaignOutcomeForDisposition,
   computeRetrySchedule,
+  isMachineAnsweredBy,
   resolveCampaignSettings,
   type CampaignSettings,
 } from '@talkr/core';
@@ -302,7 +303,7 @@ export const cancelSiblingDials: JobHandler = async (deps, job) => {
     // whose held win was given back, a second answer) is not ringing: a
     // cancel now would cut the message off.
     const raw = call.raw as Record<string, unknown>;
-    if (raw.abandoned === true || (typeof raw.amdResult === 'string' && raw.amdResult.startsWith('machine'))) return;
+    if (raw.abandoned === true || isMachineAnsweredBy(raw.amdResult as string | undefined)) return;
     // Journal insert is the exactly-once gate: only the run that wins the
     // insert issues the provider cancel; re-runs are no-ops.
     const gate = await dbh.db

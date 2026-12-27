@@ -907,6 +907,8 @@ export async function ringAgentLeg(
     const waiting = rows.some((r) => ['queued', 'initiated', 'ringing'].includes(r.status));
     if (!waiting || rows.some((r) => r.winner === 'true')) return null;
     const old = agentLegOf((locked.rows[0] as { meta?: unknown } | undefined)?.meta);
+    // Asked twice for one batch: the leg already rung is the answer, not a second one.
+    if (old && old.batchId === batchId && old.state !== 'gone') return 'rung' as const;
     const leg: AgentLeg = { batchId, sid: null, state: 'ringing', ...(hold ? { hold: true } : {}) };
     await tx.execute(sql`
       UPDATE dial_sessions SET meta = meta || jsonb_build_object('agentLeg', ${JSON.stringify(leg)}::jsonb)
@@ -914,6 +916,7 @@ export async function ringAgentLeg(
     return { from: rows[0]!.from_number, old };
   });
   if (!claimed) return false;
+  if (claimed === 'rung') return true;
   // A leg still parked from the last batch is that batch's, not this one's.
   if (claimed.old?.sid && claimed.old.state !== 'gone' && claimed.old.batchId !== batchId) {
     await provider.hangupCall(claimed.old.sid).catch(() => undefined);

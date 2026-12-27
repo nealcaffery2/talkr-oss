@@ -48,7 +48,8 @@ export async function applyAutoDisposition(
     return { slug, applied: true };
   } catch (err) {
     // The org turned that disposition off: leave the call for a person, never fail the queue over it.
-    if (err instanceof CallServiceError && err.code === 'invalid_disposition') return { slug, applied: false };
+    // A rep got there first: theirs stands.
+    if (err instanceof CallServiceError && ['invalid_disposition', 'already_disposed'].includes(err.code)) return { slug, applied: false };
     throw err;
   }
 }

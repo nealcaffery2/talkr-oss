@@ -122,6 +122,12 @@ describe('the parked rep leg', () => {
     expect(agentDial.statusCallbackUrl).toContain(`/webhooks/telnyx/agent-leg?session=${sessionId}&batch=${batchId}`);
     expect(await legOf()).toMatchObject({ batchId, state: 'ringing', sid: agentDial.providerCallId });
 
+    // The browser asking again (a retry) does not ring a second leg.
+    const dials = ctx.providerDials.length;
+    expect(await askForLeg(batchId)).toEqual({ agent_leg: true });
+    expect(ctx.providerDials.length).toBe(dials);
+    expect(await legOf()).toMatchObject({ batchId, sid: agentDial.providerCallId });
+
     await legStatus(batchId, agentDial.providerCallId, 'in-progress');
     expect(await legOf()).toMatchObject({ state: 'up', sid: agentDial.providerCallId });
 

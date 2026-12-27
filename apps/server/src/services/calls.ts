@@ -18,6 +18,7 @@ export class CallServiceError extends Error {
       | 'no_caller_id'
       | 'not_found'
       | 'invalid_disposition'
+      | 'already_disposed'
       | 'lead_mismatch'
       | 'forbidden'
       | 'call_not_active'
@@ -259,8 +260,10 @@ export async function setDisposition(
         wrapupCompletedAt: new Date(),
         crmSyncStatus: call.leadId ? 'pending' : 'none',
       })
-      .where(eq(schema.calls.id, callId))
+      // Talkr's own pick never replaces one a rep or the CRM made meanwhile.
+      .where(and(eq(schema.calls.id, callId), ctx.system ? isNull(schema.calls.dispositionId) : undefined))
       .returning();
+    if (!rows[0]) throw new CallServiceError('already_disposed', 'the call already has a disposition');
 
     // DNC disposition writes suppression immediately (docs/security.md §9).
     if (disposition.addsSuppression) {
@@ -325,7 +328,7 @@ export async function setDisposition(
       correlationId: call.correlationId,
     });
 
-    return rows[0]!;
+    return rows[0];
   });
 
   await publishBusEvent(dbh.pool, {

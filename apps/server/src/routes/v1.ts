@@ -5,6 +5,7 @@
 
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { decodeJwt } from 'jose';
 import { z } from 'zod';
 import {
   PRESENCE_FRESHNESS_MS,
@@ -130,6 +131,7 @@ function mapServiceError(err: unknown, reply: FastifyReply): FastifyReply | null
     no_caller_id: 409,
     not_found: 404,
     invalid_disposition: 400,
+    already_disposed: 409,
     lead_mismatch: 400,
     forbidden: 403,
     call_not_active: 409,
@@ -247,7 +249,9 @@ export function registerV1Routes(app: FastifyInstance, deps: AppDeps): void {
       );
       if (authCacheMs > 0 && authorization && req.authCtx) {
         if (authCache.size > 2000) authCache.clear();
-        authCache.set(authorization, { ctx: req.authCtx, until: Date.now() + authCacheMs });
+        // Never past the token's own expiry: a cache hit skips the verifier.
+        const { exp } = decodeJwt(authorization.replace(/^Bearer\s+/i, ''));
+        authCache.set(authorization, { ctx: req.authCtx, until: Math.min(Date.now() + authCacheMs, exp ? exp * 1000 : Infinity) });
       }
     }
     // Product testing without sign-in (config.ts): no valid bearer means the

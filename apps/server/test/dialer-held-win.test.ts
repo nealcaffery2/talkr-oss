@@ -183,6 +183,19 @@ describe('a win held until detection says who answered', () => {
     await finishAll(calls, agentSid, batchId);
   });
 
+  it('a fax hearing the recording is not cut off when another line wins', async () => {
+    const { batchId, calls, agentSid } = await batch({ hold: true });
+    const [a, b, c] = calls as [typeof calls[number], typeof calls[number], typeof calls[number]];
+    await answer(a.id, a.providerCallId!);
+    await verdict(a.id, a.providerCallId!, 'fax');
+    const canceled = ctx.canceledCalls.length;
+    await answer(b.id, b.providerCallId!);
+    await verdict(b.id, b.providerCallId!, 'human');
+    await ctx.runner.drain();
+    expect(ctx.canceledCalls.slice(canceled)).toEqual([c.providerCallId]);
+    await finishAll(calls, agentSid, batchId);
+  });
+
   it('no verdict in six seconds is a person: the other lines are cancelled when the browser next asks', async () => {
     const { batchId, calls, agentSid } = await batch({ hold: true });
     const [a, b, c] = calls as [typeof calls[number], typeof calls[number], typeof calls[number]];

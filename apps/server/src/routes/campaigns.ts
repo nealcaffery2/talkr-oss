@@ -121,6 +121,7 @@ function mapError(err: unknown, reply: FastifyReply): FastifyReply | null {
       no_caller_id: 409,
       not_found: 404,
       invalid_disposition: 400,
+      already_disposed: 409,
       lead_mismatch: 400,
       forbidden: 403,
       call_not_active: 409,
